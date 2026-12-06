@@ -1,0 +1,56 @@
+# Secrets and local configurations
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.local
+configuration.yaml
+secrets.yaml
+secrets.yml
+credentials.json
+auth.json
+tokens.json
+ha-token*
+.storage/
+.ssh/
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+
+# Home and device data, logs, private agent records
+/.local/
+/private/
+/config/local/
+/docs/dual-agent-studio/
+/docs/collaboration/private/
+device-list.json
+entities.local.json
+home-network.*
+*.log
+/logs/
+/screenshots/
+
+# Local dependencies and generated packages
+/one-os_dev-skill/
+/sdk/
+/firmware/
+/vendor/
+/build/
+/dist/
+/out/
+/delivery/
+/verification/
+*.elf
+*.bin
+*.zip
+__pycache__/
+.venv/
+
+# Editor and OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
