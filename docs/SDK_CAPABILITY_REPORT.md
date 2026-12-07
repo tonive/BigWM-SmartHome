@@ -6,9 +6,9 @@
 | --- | --- | --- |
 | LAN、HTTP、HTTPS | `dawan_services.h`、公共 API「通用网络与协议」。GET/POST，HTTPS 验证证书，HTTP 限 RFC1918 IPv4 字面地址，单请求及响应各 64 KiB。 | 7B 已验证 HTTP，以及使用证书域名直连 HTTPS。两个不带令牌的请求均收到预期 401。应用的 HTTP 选择流程待验证。 |
 | Authorization 与 Content-Type | 普通 `DAWAN_HTTP` 支持单 Authorization。多个请求头走 `DAWAN_HTTP_HEADERS` 和 `http-headers-v1`，最多 8 个头、合计 4 KiB。 | 7B 的多头 GET 使用虚构 Bearer 值及 Accept 头，收到 401。首次显式添加 Content-Type 的多头 POST 被宿主拒绝。真实认证和测试开关服务调用均通过标准 `DAWAN_HTTP` 验证。 |
-| WebSocket | 官方 ELF 参考说明 `DAWAN_STREAM_OPEN` 可建立带校验的 TLS 流，应用自行实现握手、帧、心跳、重连及关闭。 | 7B 已验证证书校验、WSS 握手、真实认证和初始订阅状态。打开和写入复用流标识，写入后从接收事件验证对端响应。 |
+| WebSocket | 官方 ELF 参考说明 `DAWAN_STREAM_OPEN` 可建立带校验的 TLS 流，应用自行实现握手、帧、心跳、重连及关闭。 | 7B 已验证证书校验、WSS 握手、真实认证、订阅快照、实时变更推送及主动重建连接后的重新订阅。打开和写入复用流标识，写入后从接收事件验证对端响应。 |
 | JSON 和大列表 | jobs 返回有界字节缓冲。应用自行解析 JSON。 | 计划使用有界解析，实测 HA 响应大小。HA REST 全量状态接口不可假定支持分页，超限时评估 WebSocket 接收或按已知实体逐项读取。 |
-| 定时刷新和重连 | `DAWAN_TICK`、异步 jobs、公开生命周期。 | 调度、退避、重新取状态及断线控制去重为应用工作，待真机验证。 |
+| 定时刷新和重连 | `DAWAN_TICK`、异步 jobs、公开生命周期。 | 已验证主动重建 WSS 后重新认证、订阅和读取当前状态。实际断网、退避和控制去重待真机验证。 |
 | 本地持久化 | `DAWAN_KV_GET/PUT`，按实例隔离，8 键且每值至多 8192 B。当前无键删除接口。 | 文档确认。收藏和设置的保留、更新与异常恢复待测。 |
 | 凭据保存与清除 | `DAWAN_SECRET_GET/PUT` 按实例隔离。SDK 文档未保证静态加密，未提供键删除 API。 | 发布前必须验证可接受的设备保管和清除行为。验证覆盖后能否撤销本机使用、重启后状态以及 HA 端撤销。现阶段采用一次性测试会话凭据，禁止写入普通 KV。 |
 | 生命周期、设备唤醒 | 官方 START/TICK/STOP 和 jobs cancel/drained、`retire_ui`。应用退出后系统不保持业务监控，保屏为可选候选能力。 | 最小示例主机构建通过。加载、正常退出和屏幕休眠/恢复待实测。 |
