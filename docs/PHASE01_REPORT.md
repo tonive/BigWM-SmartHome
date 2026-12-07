@@ -12,7 +12,8 @@
 | 令牌输入开发验证 | 7B 已解密并确认一次性粘贴，先验证并清除虚构值，再接收用户在本地隐藏窗口粘贴的测试令牌。配对只使用经 USB 取得的临时公开信息和局域网加密消息。设备在测试完成时清除内存中的令牌。 |
 | 真实认证与实体读取 | **电脑与 7B 均通过。** 7B 直接通过验证证书的 HTTPS 访问 `/api/`、`/api/config`、`/api/states`、单个传感器状态及 `/api/services`，五项均为 HTTP 200。验收只记录测试项和状态码。 |
 | 电脑 WebSocket | 已通过证书校验建立 WSS，收到 `101 Switching Protocols` 和 `auth_required`。 |
-| 7B WebSocket | 首轮真机验证通过 `DAWAN_STREAM_OPEN` 打开了经证书校验的 TLS 流。首次写入被宿主拒绝，连接关闭，发送字节数为零。握手、认证、订阅和断线恢复仍待验证。 |
+| 7B WebSocket 握手 | **7B 真机通过。** 使用同一流标识打开 TLS 流及写入握手请求，校验 `101 Switching Protocols` 和 `Sec-WebSocket-Accept`，收到 HA 的 `auth_required`。发送请求后按收到的字节流推进状态。 |
+| 7B WebSocket 认证与订阅 | **7B 收到 `auth_ok` 并取得初始状态。** 使用 `subscribe_entities` 订阅单个独立测试开关。状态变更推送、重连后重新订阅和真实网络中断恢复待验证。 |
 | 测试开关控制 | **7B 真机通过。** 对独立的 Home Assistant `input_boolean` 辅助元素依次读取初态、发送相反状态的服务请求、读回变化、发送恢复请求并再次读回。五步均为 HTTP 200，最终状态与初态一致。 |
 | 控制请求兼容性 | 首轮多请求头 POST 在宿主提交阶段被拒绝。改用公开 `DAWAN_HTTP` 的单 Authorization 请求头和 JSON 请求体后，服务调用通过。测试结束后探针清除内存中的令牌，退出记录确认 jobs 排空。 |
 
