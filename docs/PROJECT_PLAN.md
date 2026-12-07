@@ -1,6 +1,6 @@
 # 开发计划
 
-当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 能收到 Home Assistant HTTP 响应，下一步验证真实认证与实体读取。
+当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 直连 Home Assistant HTTPS 和证书校验，下一步验证真实认证与实体读取。
 
 ## 开发前判断
 

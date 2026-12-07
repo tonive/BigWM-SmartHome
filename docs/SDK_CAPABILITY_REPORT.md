@@ -4,7 +4,7 @@
 
 | 能力 | 公开证据 | 本项目结果 |
 | --- | --- | --- |
-| LAN、HTTP、HTTPS | `dawan_services.h`、公共 API「通用网络与协议」。GET/POST，HTTPS 验证证书，HTTP 限 RFC1918 IPv4 字面地址，单请求及响应各 64 KiB。 | 7B 直连 HA 的普通 HTTP GET 收到预期 401。HTTPS 证书信任和应用的 HTTP 选择流程待验证。 |
+| LAN、HTTP、HTTPS | `dawan_services.h`、公共 API「通用网络与协议」。GET/POST，HTTPS 验证证书，HTTP 限 RFC1918 IPv4 字面地址，单请求及响应各 64 KiB。 | 7B 已验证 HTTP，以及使用证书域名直连 HTTPS。两个不带令牌的请求均收到预期 401。应用的 HTTP 选择流程待验证。 |
 | Authorization 与 Content-Type | 普通 `DAWAN_HTTP` 支持单 Authorization。多个请求头走 `DAWAN_HTTP_HEADERS` 和 `http-headers-v1`，最多 8 个头、合计 4 KiB。 | 7B 的多头 GET 使用虚构 Bearer 值及 Accept 头，收到 401。正向认证及包含 Content-Type 的控制请求待验证。 |
 | WebSocket | 官方 ELF 参考说明 `DAWAN_STREAM_OPEN` 可建立带校验的 TLS 流，应用自行实现握手、帧、心跳、重连及关闭。 | WSS 客户端路径有文档，待真机验证。公开 TLS 流说明未确认明文 `ws://` 客户端路径，优先验证 WSS，必要时验证 REST 降级。 |
 | JSON 和大列表 | jobs 返回有界字节缓冲。应用自行解析 JSON。 | 计划使用有界解析，实测 HA 响应大小。HA REST 全量状态接口不可假定支持分页，超限时评估 WebSocket 接收或按已知实体逐项读取。 |

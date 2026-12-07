@@ -1,12 +1,13 @@
 # Phase 01 Home Assistant 直连验证
 
-**状态：进行中。** 7B 已通过局域网直连 HA HTTP API，正向认证及设备业务尚待验证。
+**状态：进行中。** 7B 已通过局域网直连 HA HTTPS API，正向认证及设备业务尚待验证。
 
 | 检查 | 结果 |
 | --- | --- |
 | 电脑访问 HA | 不带认证的 `GET /api/` 收到 HTTP 401。 |
 | 7B 直接访问 HA | 使用 OneOS `DAWAN_HTTP` 发送同一路径的 GET，收到 HTTP 401。 |
 | 无效凭据 | 7B 用 `DAWAN_HTTP_HEADERS` 发送虚构 Bearer 值及 `Accept: application/json`。服务器返回 HTTP 401。此步骤未使用真实令牌。 |
+| 7B HTTPS 和证书校验 | 本地 DNS 返回 HA 局域网地址。电脑和 7B 均使用证书域名直连 HA HTTPS，证书校验保持启用，不带令牌的 `GET /api/` 收到 HTTP 401。 |
 | 构建、安装和退出 | 只读 DEV 探针经官方工具构建和预检，安装包长度与 SHA256 一致。7B 已执行探针并正常退出，日志确认 jobs 排空。 |
 | 真实认证与实体读取 | 等待验证。在临时测试令牌配置后，依次验证 `/api/`、`/api/config`、`/api/states`、单实体和 `/api/services`，日志只保留脱敏结果。 |
 | WebSocket 与设备控制 | 待验证 WSS 或低频 REST 降级、断线恢复及获明确授权的测试实体控制。 |

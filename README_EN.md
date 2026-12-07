@@ -4,7 +4,7 @@
 
 An open-source smart home controller for BigWM devices, connecting directly to Home Assistant over the local network. The project aims to make frequently used controls, sensor readings, and scenes available from a desktop touchscreen.
 
-**Status: Phase 01 integration is in progress. V0.1.0 is the target release.** A 7B passed development installation, native button interaction, and clean exit. A direct request to Home Assistant returned the expected HTTP 401. Successful authentication, device operations, and a release package are pending. [Phase 01 progress](docs/PHASE01_REPORT.md)
+**Status: Phase 01 integration is in progress. V0.1.0 is the target release.** A 7B passed development installation, native button interaction, clean exit, and certificate validation on a direct HTTPS connection to Home Assistant. Successful authentication, device operations, and a release package are pending. [Phase 01 progress](docs/PHASE01_REPORT.md)
 
 This independent third-party project has no confirmed partnership with or endorsement from BigWM, Xiaomi, or Home Assistant.
 
