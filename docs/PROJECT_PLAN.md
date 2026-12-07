@@ -1,6 +1,6 @@
 # 开发计划
 
-当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 直连 Home Assistant HTTPS 和证书校验，电脑真实认证与实体读取已通过。下一步在 7B 上完成真实认证和相同的只读检查。
+当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 直连 Home Assistant HTTPS、证书校验、真实认证与实体读取。下一步验证实时状态同步、断线恢复和已获授权的测试实体控制。
 
 ## 开发前判断
 
