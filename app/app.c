@@ -82,14 +82,38 @@ static void label(int x, int y, int width, int height, int size, const char *tex
     n->size = sizeof(*n);
     n->kind = DAWAN_LABEL;
     n->x = x; n->y = y; n->width = width; n->height = height;
-    n->pixels = size; n->opacity = 255; n->foreground = 0xe6eef7;
+    n->pixels = size; n->opacity = 255; n->foreground = 0xf1f5f9;
     if (action) {
         n->action = action;
         n->flags = DAWAN_CLICKABLE;
-        n->background = 0x263d54;
+        n->background = 0x222e3c;
         n->radius = 5;
+    } else {
+        n->background = 0x0f141a;
     }
     copy(n->text, text);
+}
+
+static void panel(int x, int y, int width, int height, uint32_t color) {
+    dawan_ui_node *n = &nodes[node_count++];
+    wipe(n, sizeof(*n));
+    n->size = sizeof(*n);
+    n->kind = DAWAN_BOX;
+    n->x = x;
+    n->y = y;
+    n->width = width;
+    n->height = height;
+    n->background = color;
+    n->opacity = 255;
+    n->radius = 9;
+}
+
+static void card_label(int x, int y, int width, int height, int size, const char *text,
+                       unsigned action, uint32_t surface, uint32_t foreground) {
+    label(x, y, width, height, size, text, action);
+    dawan_ui_node *n = &nodes[node_count - 1];
+    n->foreground = foreground;
+    if (!action) n->background = surface;
 }
 
 static int favorite_index(const char *id) {
@@ -138,18 +162,22 @@ static void render_dashboard(void) {
         label(550, 429, 228, 37, 19, "Show results", SEARCH_DONE);
         return;
     }
-    label(20, 88, 155, 34, 19, "Settings", SETTINGS);
-    label(185, 88, 155, 34, 19, "Refresh", REFRESH);
-    label(350, 88, 218, 34, 19, favorites_only ? "All entities" : "Favorites", SHOW_FAVORITES);
-    label(580, 88, 198, 34, 19, query[0] ? "Edit search" : "Search", SEARCH);
     if (selected >= 0 && (unsigned)selected < count) {
         const ha_entity *entity = &entities[selected];
-        label(20, 150, 760, 45, 25, entity->name[0] ? entity->name : entity->id, 0);
-        label(20, 210, 760, 38, 20, requested_on ? "Switch this entity on?" : "Switch this entity off?", 0);
-        label(20, 285, 160, 46, 21, "Cancel", CANCEL_CONTROL);
-        label(190, 285, 180, 46, 21, "Confirm", CONFIRM_CONTROL);
+        panel(100, 104, 600, 330, 0x18212b);
+        card_label(124, 128, 552, 44, 30, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
+        card_label(124, 190, 552, 38, 22, requested_on ? "Turn this entity on?" : "Turn this entity off?", 0, 0x18212b, 0xf1f5f9);
+        card_label(124, 233, 552, 38, 18, entity->state, 0, 0x18212b, 0x94a3b8);
+        label(124, 344, 264, 68, 22, "Cancel", CANCEL_CONTROL);
+        label(412, 344, 264, 68, 22, requested_on ? "Confirm on" : "Confirm off", CONFIRM_CONTROL);
+        nodes[node_count - 1].background = 0x38bdf8;
+        nodes[node_count - 1].foreground = 0x0f141a;
         return;
     }
+    label(16, 88, 155, 44, 18, "Settings", SETTINGS);
+    label(183, 88, 151, 44, 18, "Refresh", REFRESH);
+    label(346, 88, 206, 44, 18, favorites_only ? "All entities" : "Favorites", SHOW_FAVORITES);
+    label(564, 88, 220, 44, 18, query[0] ? "Edit search" : "Search", SEARCH);
     unsigned visible = 0, skip = first, total = rendered_count();
     if (!total) label(20, 160, 740, 45, 22, count ? "No matching entities." : "No supported entities loaded.", 0);
     for (unsigned i = 0; i < count && visible < VISIBLE_ROWS; ++i) {
@@ -157,16 +185,20 @@ static void render_dashboard(void) {
         int favorite = favorite_index(entity->id);
         if (!matches_filters(entity)) continue;
         if (skip) { --skip; continue; }
-        int y = 135 + (int)visible++ * 45;
-        label(20, y, 485, 40, 20, entity->name[0] ? entity->name : entity->id, 0);
-        label(513, y, 152, 40, 19, entity->state,
-              online && active == IDLE && next != VERIFY_STATE && ha_service(entity) ? ENTITY_BASE + i : 0);
-        label(673, y, 107, 40, 17, favorite >= 0 ? "Unstar" : "Star", FAVORITE_BASE + i);
+        int x = 16 + (int)(visible % 3) * 260;
+        int y = 148 + (int)(visible++ / 3) * 134;
+        int on = same(entity->state, "on");
+        uint32_t surface = on ? 0x1d3549 : 0x18212b;
+        panel(x, y, 248, 122, surface);
+        card_label(x + 12, y + 10, 224, 34, 22, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
+        unsigned control = online && active == IDLE && next == IDLE && ha_service(entity) ? ENTITY_BASE + i : 0;
+        card_label(x + 12, y + 65, 135, 46, 18, entity->state, control, surface, on ? 0x22c55e : 0xf1f5f9);
+        label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "Unstar" : "Star", FAVORITE_BASE + i);
     }
-    if (first) label(20, 426, 160, 39, 19, "Previous", PREVIOUS);
-    if (first + VISIBLE_ROWS < total) label(189, 426, 160, 39, 19, "Next", NEXT);
-    if (limited) label(360, 426, 218, 39, 18, "List capped at 64.", 0);
-    label(590, 426, 188, 39, 19, categories[category], NEXT_CATEGORY);
+    if (first) label(16, 414, 160, 50, 18, "Previous", PREVIOUS);
+    if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "Next", NEXT);
+    if (limited) label(360, 414, 218, 50, 18, "List capped at 64.", 0);
+    label(590, 414, 194, 50, 18, categories[category], NEXT_CATEGORY);
 }
 
 static void render(const dawan_app_host *host) {
@@ -176,8 +208,8 @@ static void render(const dawan_app_host *host) {
     background->size = sizeof(*background);
     background->kind = DAWAN_BOX;
     background->width = 800; background->height = 480;
-    background->background = 0x111d2a; background->opacity = 255;
-    label(20, 13, 760, 35, 27, "BigWM Smart Home", 0);
+    background->background = 0x0f141a; background->opacity = 255;
+    label(16, 13, 768, 35, 30, "BigWM Smart Home", 0);
     label(20, 53, 760, 32, 18, notice, 0);
     if (page == SETUP) {
         label(20, 86, 174, 34, 19, "HTTPS address", EDIT_ENDPOINT);
