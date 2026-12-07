@@ -166,6 +166,10 @@ static int supported(const char *id) {
            prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.");
 }
 
+int ha_state_string(const uint8_t *json, size_t size, char *out, size_t capacity) {
+    return capacity && text((span){json, json + size}, out, capacity, 0);
+}
+
 static int entity_from(span object, ha_entity *entity) {
     if (!text(member(object, "entity_id"), entity->id, sizeof(entity->id), 1) ||
         !text(member(object, "state"), entity->state, sizeof(entity->state), 0) ||

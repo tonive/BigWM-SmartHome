@@ -40,3 +40,15 @@ python "$sdk/tools/screenshot.py" --out .local/screen.png
 python "$sdk/tools/build_elf.py" app --out .local/app-package --cc "$gcc"
 python "$sdk/skills/wanmo-app-dev/scripts/package_app.py" --kind elf --sdk-root "$sdk" --package .local/app-package --output .local/app-delivery
 ```
+
+## 从电脑配置连接
+
+开发版保留设备端输入，也可以在 7B 点 **Set up from PC** 并确认一次局域网配对。在安装了 Tk、`pyserial`、`cryptography` 和 `websockets` 的 Python 环境运行下列工具。使用设备识别出的实际端口。
+
+```powershell
+python tools/configure.py --sdk-root "$sdk" --port "$uart"
+```
+
+工具通过 USB 读取配对屏幕中的临时公钥，并在本地窗口输入 HA 地址及令牌。局域网消息包含加密后的配置。大万随后使用经证书校验的 HTTPS/WSS 直连 Home Assistant。该工具只用于首次配置和会话重新认证，日常读取和控制由设备直接完成。
+
+加密实现使用 [Monocypher 4.0.3](https://monocypher.org/download/) 的原样 C 源文件。随源码与二进制分发时保留 [Monocypher 许可](../app/vendor/monocypher/LICENCE.md)。

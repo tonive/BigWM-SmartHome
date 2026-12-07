@@ -1,15 +1,17 @@
 #include "dawan_services.h"
 #include "ha.h"
+#include "pair.h"
+#include "live.h"
 
 __attribute__((section(".dawan"), used, retain))
 static const dawan_module_info module = {
-    DAWAN_MODULE_MAGIC, sizeof(dawan_module_info), DAWAN_ABI_APP, 3, {0}
+    DAWAN_MODULE_MAGIC, sizeof(dawan_module_info), DAWAN_ABI_STREAMING, 3, {0}
 };
 
-enum page { STARTING, SETUP, DASHBOARD };
+enum page { STARTING, SETUP, PAIRING, DASHBOARD };
 enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, READ_LIST, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
-              PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL,
+              PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230 };
 enum { VISIBLE_ROWS = 6 };
 
@@ -19,13 +21,14 @@ static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTI
 static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
 static uint8_t response[65536];
 static ha_entity entities[HA_ENTITY_LIMIT], staging[HA_ENTITY_LIMIT];
-static dawan_ui_node nodes[84];
+static dawan_ui_node nodes[PAIR_TILE_COUNT + 8];
 static enum page page;
 static enum operation active, next;
 static uint32_t revision;
-static uint64_t job_id, refresh_at, now;
+static uint64_t job_id, refresh_at, live_retry_at, catalog_at, now;
 static unsigned count, first, favorite_count, failures, node_count;
-static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on;
+static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on, frame_ready;
+static int settings_pending;
 static const char *notice, *endpoint_key;
 
 static void wipe(volatile void *buffer, size_t size) {
@@ -139,6 +142,7 @@ static void render(const dawan_app_host *host) {
     if (page == SETUP) {
         label(20, 86, 174, 34, 19, "HTTPS address", EDIT_ENDPOINT);
         label(204, 86, 159, 34, 19, "Access token", EDIT_TOKEN);
+        if (next == IDLE && active == IDLE) label(530, 86, 248, 34, 19, "Set up from PC", PAIR_FROM_PC);
         label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "Token entered (hidden)" : "Enter token (hidden)") : endpoint, 0);
         for (unsigned i = 0; keys[i]; ++i) {
             char key[] = {keys[i], 0};
@@ -147,6 +151,9 @@ static void render(const dawan_app_host *host) {
         label(20, 429, 160, 37, 19, "Backspace", BACKSPACE);
         label(190, 429, 115, 37, 19, "Clear", CLEAR);
         if (next == IDLE && active == IDLE) label(550, 429, 228, 37, 19, "Connect", CONNECT);
+    } else if (page == PAIRING) {
+        if (pair_show_frame(nodes + node_count)) node_count += PAIR_TILE_COUNT;
+        label(20, 429, 180, 37, 19, "Cancel", PAIR_CANCEL);
     } else if (page == DASHBOARD) {
         render_dashboard();
     }
@@ -162,6 +169,19 @@ static void offline(const char *message) {
     if (failures < 4) ++failures;
     refresh_at = now + ha_refresh_delay(failures);
     status(message);
+}
+
+static int state_current(void) {
+    return online && (live_ready() || now < refresh_at);
+}
+
+static void enter_settings(void) {
+    wipe(authorization, sizeof(authorization));
+    online = 0;
+    page = SETUP;
+    selected = -1;
+    settings_pending = 0;
+    status("Connection settings");
 }
 
 static void submit(const dawan_app_host *host) {
@@ -261,6 +281,7 @@ static void poll(const dawan_app_host *host) {
             online = 1;
             failures = 0;
             refresh_at = now + ha_refresh_delay(0);
+            catalog_at = now + 120000;
             if (save_endpoint) { next = SAVE_ENDPOINT; save_endpoint = 0; }
             status("Connected via HTTPS");
         } else {
@@ -291,11 +312,34 @@ static void poll(const dawan_app_host *host) {
     dirty = 1;
 }
 
-static void handle(unsigned action) {
+static void connect_to_ha(void) {
+    static const char prefix[] = "Bearer ";
+    for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
+    page = DASHBOARD;
+    count = first = failures = 0;
+    online = 0;
+    live_retry_at = 0;
+    selected = -1;
+    next = READ_LIST;
+    save_endpoint = 1;
+    status("Connecting to Home Assistant...");
+}
+
+static void handle(const dawan_streaming_host *stream, unsigned action) {
+    if (page == PAIRING) {
+        if (action == PAIR_CANCEL) pair_cancel();
+        return;
+    }
     if (page == SETUP && active == IDLE && next == IDLE) {
         char *field = edit_token ? authorization + 7 : endpoint;
         unsigned capacity = edit_token ? sizeof(authorization) - 7 : sizeof(endpoint);
-        if (action == EDIT_ENDPOINT || action == EDIT_TOKEN) edit_token = action == EDIT_TOKEN;
+        if (action == PAIR_FROM_PC) {
+            if (pair_begin(stream)) {
+                page = PAIRING;
+                frame_ready = 0;
+                status("Confirm local pairing on this screen.");
+            } else status("Secure pairing unavailable.");
+        } else if (action == EDIT_ENDPOINT || action == EDIT_TOKEN) edit_token = action == EDIT_TOKEN;
         else if (action == BACKSPACE) { unsigned n = length(field); if (n) field[n - 1] = 0; }
         else if (action == CLEAR) wipe(field, capacity);
         else if (action >= KEY_BASE && action < KEY_BASE + sizeof(keys) - 1) {
@@ -304,27 +348,17 @@ static void handle(unsigned action) {
         } else if (action == CONNECT) {
             if (!ha_endpoint_valid(endpoint)) status("Use https://host with an optional port.");
             else if (!ha_token_valid(authorization + 7)) status("Enter a valid Home Assistant access token.");
-            else {
-                static const char prefix[] = "Bearer ";
-                for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
-                page = DASHBOARD;
-                count = first = failures = 0;
-                online = 0;
-                selected = -1;
-                next = READ_LIST;
-                save_endpoint = 1;
-                status("Connecting to Home Assistant...");
-            }
+            else connect_to_ha();
         }
         dirty = 1;
     } else if (page == DASHBOARD) {
         if (active == SET_STATE || active == VERIFY_STATE || next == SET_STATE || next == VERIFY_STATE) return;
         if (action == SETTINGS && active == IDLE && next == IDLE) {
-            wipe(authorization, sizeof(authorization));
-            online = 0;
-            page = SETUP;
-            selected = -1;
-            status("Connection settings");
+            if (live_active()) {
+                selected = -1;
+                settings_pending = 1;
+                status("Closing live connection...");
+            } else enter_settings();
         } else if (action == REFRESH && active == IDLE && next == IDLE) {
             selected = -1;
             next = READ_LIST;
@@ -335,12 +369,17 @@ static void handle(unsigned action) {
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
         else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
-        else if (action == CONFIRM_CONTROL && selected >= 0 && online && active == IDLE && next == IDLE && now < refresh_at) {
-            next = SET_STATE;
-            status("Sending control request...");
-        } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && online && next == IDLE && active == IDLE) {
+        else if (action == CONFIRM_CONTROL && selected >= 0 && state_current() && active == IDLE && next == IDLE) {
+            if (!ha_service(&entities[selected]) || same(entities[selected].state, requested_on ? "on" : "off")) {
+                selected = -1;
+                status("State changed. Select the entity again.");
+            } else {
+                next = SET_STATE;
+                status("Sending control request...");
+            }
+        } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
             unsigned i = action - ENTITY_BASE;
-            if (ha_service(&entities[i]) && now < refresh_at) {
+            if (ha_service(&entities[i])) {
                 selected = (int)i;
                 requested_on = same(entities[i].state, "off");
             }
@@ -358,14 +397,17 @@ static void handle(unsigned action) {
 }
 
 int32_t dawan_main(const dawan_host *base, uint32_t event) {
-    if (!base || base->abi != DAWAN_ABI_APP || base->size != sizeof(dawan_app_host)) return DAWAN_VERSION;
-    const dawan_app_host *host = (const dawan_app_host *)base;
+    if (!base || base->abi != DAWAN_ABI_STREAMING || base->size != sizeof(dawan_streaming_host)) return DAWAN_VERSION;
+    const dawan_streaming_host *stream = (const dawan_streaming_host *)base;
+    const dawan_app_host *host = &stream->base.base;
     if (!host->jobs || !host->jobs->submit || !host->jobs->poll || !host->jobs->cancel ||
         !host->jobs->drained || !host->retire_ui || !host->ui.present || !host->ui.poll ||
         !host->system) return DAWAN_VERSION;
     if (event == DAWAN_STOP) {
         host->jobs->cancel(base->instance, base->instance);
         if (host->jobs->drained(base->instance, base->instance) != DAWAN_OK) return DAWAN_BUSY;
+        pair_clear();
+        live_clear();
         wipe(authorization, sizeof(authorization));
         wipe(response, sizeof(response));
         wipe(staging, sizeof(staging));
@@ -378,21 +420,67 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         revision = 0; job_id = 0; page = STARTING; active = IDLE; next = HOST_INFO;
         selected = -1; online = 0; count = first = favorite_count = failures = 0;
         edit_token = favorites_only = save_endpoint = limited = 0;
+        settings_pending = 0;
         wipe(endpoint, sizeof(endpoint));
         wipe(authorization, sizeof(authorization));
+        pair_clear();
+        live_clear();
         status("Starting OneOS services...");
     }
     dawan_system system = {.size = sizeof(system)};
     if (host->system(base->instance, &system) == DAWAN_OK) now = system.monotonic_ms;
     dawan_ui_event tap = {.size = sizeof(tap)};
     if (host->ui.poll(base->instance, &tap) == DAWAN_OK && tap.revision == revision)
-        handle(tap.action);
-    if (active != IDLE) poll(host);
-    if (page == DASHBOARD && active == IDLE && next == IDLE && now >= refresh_at) {
-        selected = -1;
-        next = READ_LIST;
+        handle(stream, tap.action);
+    if (page == PAIRING) {
+        pair_config configuration;
+        int paired = pair_tick(stream, now, &job_id, &configuration);
+        if (paired == 1) {
+            wipe(authorization, sizeof(authorization));
+            copy(endpoint, configuration.endpoint);
+            copy(authorization + 7, configuration.token);
+            wipe(&configuration, sizeof(configuration));
+            connect_to_ha();
+        } else if (paired < 0) {
+            page = paired == -2 ? STARTING : SETUP;
+            status(paired == -2 ? "Could not close pairing. Reopen the app." : "Pairing ended. Try again if needed.");
+        } else if (!frame_ready && pair_frame_ready()) {
+            frame_ready = 1;
+            status("Continue in the setup tool on the connected PC.");
+        }
     }
-    if (active == IDLE) submit(host);
+    if (active != IDLE) poll(host);
+    if (page == DASHBOARD && active == IDLE) {
+        if (live_active()) {
+            if (!settings_pending && next == IDLE && live_ready() && now >= catalog_at && selected < 0) next = READ_LIST;
+            int was_ready = live_ready();
+            int result = live_tick(stream, endpoint, authorization + 7, entities, count, now, next != IDLE || settings_pending);
+            if (result == LIVE_UPDATED) {
+                if (!was_ready && live_ready()) status("Connected - live updates");
+                dirty = 1;
+            } else if (result == LIVE_BLOCKED) {
+                next = IDLE;
+                online = 0;
+                selected = -1;
+                page = STARTING;
+                wipe(authorization, sizeof(authorization));
+                status("Connection did not close. Reopen BigWM Smart Home.");
+            } else if (result == LIVE_FALLBACK) {
+                next = IDLE;
+                offline("Live connection lost. Retrying over HTTPS...");
+                live_retry_at = now + 10000;
+            }
+            if (!live_active() && settings_pending && page == DASHBOARD) enter_settings();
+        } else if (next == IDLE) {
+            if (now >= refresh_at) {
+                selected = -1;
+                next = READ_LIST;
+            } else if (online && count && now >= live_retry_at && selected < 0) {
+                if (!live_start(stream, endpoint, now, &job_id)) live_retry_at = now + 10000;
+            }
+        }
+    }
+    if (active == IDLE && !live_active()) submit(host);
     if (dirty) render(host);
     return DAWAN_OK;
 }

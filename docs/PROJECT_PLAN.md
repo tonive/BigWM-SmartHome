@@ -1,6 +1,6 @@
 # 开发计划
 
-当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 直连 Home Assistant HTTPS、证书校验、真实认证、实体读取、独立测试开关控制及恢复，以及 WSS 实时推送和重新订阅。[Phase 02](PHASE02_REPORT.md) 已开始，应用主体在 7B 显示连接设置。实际断网恢复并入主体的真机联调。
+当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 直连 Home Assistant HTTPS、证书校验、真实认证、实体读取、独立测试开关控制及恢复，以及 WSS 实时推送和重新订阅。[Phase 02](PHASE02_REPORT.md) 的应用主体已在 7B 通过一次性加密配置直连 HA，并建立实时订阅。主体控制和实际断网恢复继续真机联调。
 
 ## 开发前判断
 

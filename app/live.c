@@ -1,0 +1,267 @@
+#include "live.h"
+
+enum phase { OFF, OPEN, HEADERS, GREETING, AUTH_SEND, AUTH_WAIT, SUB_SEND, SUB_WAIT, LIVE,
+             END_FRAME, END_WAIT, END_STREAM, END_RESULT };
+static enum phase phase;
+static uint64_t id, deadline, heartbeat, heartbeat_deadline;
+static int retire_error, waiting_pong, updated, ready, snapshot;
+static unsigned received;
+static uint8_t incoming[65536], chunk[4096], transmit[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 96];
+static char expected_accept[29];
+
+#include "ws_protocol.inc"
+
+static int operation(const dawan_streaming_host *stream, unsigned kind, const char *endpoint,
+                     const uint8_t *data, unsigned bytes) {
+    const dawan_app_host *host = &stream->base.base;
+    dawan_job job = {
+        .size = sizeof(job), .kind = kind, .timeout_ms = 6000, .response_limit = sizeof(chunk),
+        .generation = host->ui.base.instance, .id = id,
+        .url = kind == DAWAN_STREAM_OPEN ? endpoint : "",
+        .method = "", .header_name = "", .header_value = "", .key = "", .body = data, .bytes = bytes
+    };
+    return host->jobs->submit(host->ui.base.instance, &job);
+}
+
+static int send_frame(const dawan_streaming_host *stream, uint8_t opcode, const uint8_t *message, unsigned bytes) {
+    uint8_t mask[4];
+    if (bytes > sizeof(transmit) - 8 ||
+        stream->random_bytes(stream->base.base.ui.base.instance, mask, sizeof(mask)) != DAWAN_OK)
+        return DAWAN_INVALID;
+    unsigned offset = 2;
+    transmit[0] = 0x80 | opcode;
+    transmit[1] = 0x80 | (bytes < 126 ? bytes : 126);
+    if (bytes >= 126) {
+        transmit[offset++] = bytes >> 8;
+        transmit[offset++] = bytes;
+    }
+    for (unsigned i = 0; i < sizeof(mask); ++i) transmit[offset++] = mask[i];
+    for (unsigned i = 0; i < bytes; ++i) transmit[offset+i] = message[i] ^ mask[i % 4];
+    int result = operation(stream, DAWAN_STREAM_SEND, "", transmit, offset + bytes);
+    wipe(transmit, offset + bytes);
+    return result;
+}
+
+static void update_entities(struct json_span block, ha_entity *entities, unsigned count, int delta) {
+    for (unsigned i = 0; i < count; ++i) {
+        struct json_span entry = member(block, entities[i].id);
+        if (delta) entry = member(entry, "+");
+        struct json_span state = member(entry, "s");
+        char replacement[sizeof(entities[i].state)];
+        if (state.length && ha_state_string(state.bytes, state.length, replacement, sizeof(replacement)) &&
+            !equal((const uint8_t *)entities[i].state, length(entities[i].state), replacement, 0)) {
+            copy(entities[i].state, replacement);
+            updated = 1;
+        }
+    }
+}
+
+static void handle_message(struct json_span message, uint64_t now, ha_entity *entities, unsigned count) {
+    struct json_span type = member(message, "type"), number = member(message, "id");
+    if (phase == GREETING && is(type, "\"auth_required\"")) {
+        phase = AUTH_SEND;
+    } else if (phase == AUTH_WAIT) {
+        if (is(type, "\"auth_ok\"")) phase = SUB_SEND;
+        else if (is(type, "\"auth_invalid\"")) retire_error = 1;
+    } else if (phase == SUB_WAIT && is(number, "1") && is(type, "\"result\"")) {
+        if (!is(member(message, "success"), "true")) retire_error = 1;
+        else {
+            phase = LIVE;
+            heartbeat = now + 10000;
+        }
+    } else if (phase == LIVE && is(number, "1") && is(type, "\"event\"")) {
+        struct json_span event = member(message, "event");
+        if (!snapshot) {
+            struct json_span added = member(event, "a");
+            if (!added.length) return;
+            update_entities(added, entities, count, 0);
+            snapshot = ready = updated = 1;
+        } else {
+            update_entities(member(event, "a"), entities, count, 0);
+            update_entities(member(event, "c"), entities, count, 1);
+            struct json_span removed = member(event, "r");
+            if (removed.length > 2) retire_error = 1;
+        }
+    }
+}
+
+static void consume(unsigned bytes) {
+    for (unsigned i = bytes; i < received; ++i) incoming[i-bytes] = incoming[i];
+    received -= bytes;
+}
+
+static void parse(const dawan_streaming_host *stream, uint64_t now, ha_entity *entities, unsigned count) {
+    if (phase == HEADERS) {
+        unsigned end = 3;
+        while (end < received && !(incoming[end-3] == '\r' && incoming[end-2] == '\n' &&
+              incoming[end-1] == '\r' && incoming[end] == '\n')) ++end;
+        if (end >= received) {
+            if (received > 4096) retire_error = 1;
+            return;
+        }
+        if (!accept_upgrade(end + 1)) { retire_error = 1; return; }
+        consume(end + 1);
+        phase = GREETING;
+    }
+    while (received >= 2 && phase >= GREETING && phase <= END_WAIT) {
+        unsigned opcode = incoming[0] & 15, size = incoming[1] & 127, offset = 2;
+        if ((incoming[0] & 0xf0) != 0x80 || (incoming[1] & 128) || size == 127 ||
+            (opcode != 1 && opcode != 8 && opcode != 9 && opcode != 10) ||
+            (opcode >= 8 && size >= 126)) {
+            retire_error = 1;
+            return;
+        }
+        if (size == 126) {
+            if (received < 4) return;
+            size = (unsigned)incoming[2] << 8 | incoming[3];
+            offset = 4;
+        }
+        if (size > sizeof(incoming) - offset) { retire_error = 1; return; }
+        if (received < offset + size) return;
+        if (opcode == 8) {
+            if (phase != END_WAIT) retire_error = 1;
+            phase = END_STREAM;
+            received = 0;
+            return;
+        }
+        if (opcode == 9) {
+            int rc = send_frame(stream, 10, incoming + offset, size);
+            if (rc == DAWAN_BUSY) return;
+            if (rc != DAWAN_OK) { retire_error = 1; return; }
+        } else if (opcode == 10 && waiting_pong && size == 2 &&
+                   incoming[offset] == 'b' && incoming[offset + 1] == 'w') {
+            waiting_pong = 0;
+            heartbeat = now + 10000;
+        } else if (opcode == 1 && phase < END_FRAME) {
+            handle_message((struct json_span){incoming + offset, size}, now, entities, count);
+        }
+        consume(offset + size);
+    }
+}
+
+static int send_auth(const dawan_streaming_host *stream, const char *token) {
+    char message[550];
+    copy(copy(copy(message, "{\"type\":\"auth\",\"access_token\":\""), token), "\"}");
+    int rc = send_frame(stream, 1, (const uint8_t *)message, length(message));
+    wipe(message, sizeof(message));
+    return rc;
+}
+
+static int subscribe(const dawan_streaming_host *stream, const ha_entity *entities, unsigned count) {
+    static char request[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 96];
+    char *out = copy(request, "{\"id\":1,\"type\":\"subscribe_entities\",\"entity_ids\":[");
+    for (unsigned i = 0; i < count; ++i) {
+        if (i) *out++ = ',';
+        *out++ = '"';
+        out = copy(out, entities[i].id);
+        *out++ = '"';
+    }
+    copy(out, "]}");
+    int rc = send_frame(stream, 1, (const uint8_t *)request, length(request));
+    wipe(request, sizeof(request));
+    return rc;
+}
+
+int live_active(void) { return phase != OFF; }
+int live_ready(void) { return ready; }
+
+void live_clear(void) {
+    phase = OFF;
+    ready = snapshot = updated = retire_error = waiting_pong = 0;
+    wipe(incoming, sizeof(incoming));
+    received = 0;
+    wipe(chunk, sizeof(chunk));
+}
+
+static int close_result(void) {
+    int result = retire_error ? LIVE_FALLBACK : LIVE_STOPPED;
+    live_clear();
+    return result;
+}
+
+int live_start(const dawan_streaming_host *stream, const char *endpoint, uint64_t now, uint64_t *job_id) {
+    if (phase != OFF) return 0;
+    id = *job_id + 1;
+    if (operation(stream, DAWAN_STREAM_OPEN, endpoint, NULL, 0) != DAWAN_OK) return 0;
+    *job_id = id;
+    phase = OPEN;
+    deadline = now + 10000;
+    return 1;
+}
+
+int live_tick(const dawan_streaming_host *stream, const char *endpoint, const char *token,
+              ha_entity *entities, unsigned count, uint64_t now, int stop) {
+    const dawan_app_host *host = &stream->base.base;
+    uint64_t instance = host->ui.base.instance;
+    if (phase == OFF) return LIVE_STOPPED;
+    updated = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        dawan_result result = {.size = sizeof(result)};
+        if (host->jobs->poll(instance, &result, chunk, sizeof(chunk)) != DAWAN_OK) break;
+        if (result.generation != instance || result.id != id) continue;
+        if (result.kind == DAWAN_OPENED && phase == OPEN) {
+            if (result.result != DAWAN_OK) { retire_error = 1; return close_result(); }
+            if (stop) { phase = END_STREAM; deadline = now + 2500; break; }
+            uint8_t nonce[16];
+            if (stream->random_bytes(instance, nonce, sizeof(nonce)) != DAWAN_OK) { retire_error = 1; break; }
+            char request[HA_ENDPOINT_SIZE + 165], key[25];
+            encode64(key, nonce, sizeof(nonce));
+            accept_for(key, expected_accept);
+            char *at = copy(copy(request, "GET /api/websocket HTTP/1.1\r\nHost: "), endpoint + 8);
+            at = copy(at, "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ");
+            copy(copy(at, key), "\r\n\r\n");
+            if (operation(stream, DAWAN_STREAM_SEND, "", (const uint8_t *)request, length(request)) != DAWAN_OK) {
+                retire_error = 1; break;
+            }
+            phase = HEADERS;
+        } else if (result.kind == DAWAN_BYTES && phase >= HEADERS && phase <= END_WAIT) {
+            if (result.bytes > sizeof(chunk) || result.bytes > sizeof(incoming) - received) { retire_error = 1; break; }
+            for (unsigned j = 0; j < result.bytes; ++j) incoming[received++] = chunk[j];
+            parse(stream, now, entities, count);
+        } else if (result.kind == DAWAN_CLOSED) {
+            if (phase < END_FRAME) retire_error = 1;
+            return close_result();
+        } else if (result.kind == DAWAN_DONE && result.result != DAWAN_OK) {
+            if (phase == OPEN) { retire_error = 1; return close_result(); }
+            retire_error = 1;
+        }
+    }
+
+    if (received && phase >= HEADERS && phase <= END_WAIT && !retire_error) parse(stream, now, entities, count);
+    if ((phase < LIVE || (phase == LIVE && !ready)) && now >= deadline) retire_error = 1;
+    if (waiting_pong && now >= heartbeat_deadline) retire_error = 1;
+    if ((stop || retire_error) && phase < END_FRAME) {
+        ready = 0;
+        phase = retire_error || phase <= HEADERS ? END_STREAM : END_FRAME;
+        deadline = now + 3000;
+    }
+    if (phase == END_WAIT && now >= deadline) {
+        phase = END_STREAM;
+        deadline = now + 2500;
+    }
+    if ((phase == END_STREAM || phase == END_RESULT) && now >= deadline) {
+        live_clear();
+        return LIVE_BLOCKED;
+    }
+    int rc = DAWAN_OK;
+    if (phase == AUTH_SEND) {
+        rc = send_auth(stream, token);
+        if (rc == DAWAN_OK) phase = AUTH_WAIT;
+    } else if (phase == SUB_SEND) {
+        rc = subscribe(stream, entities, count);
+        if (rc == DAWAN_OK) phase = SUB_WAIT;
+    } else if (phase == LIVE && !waiting_pong && now >= heartbeat) {
+        static const uint8_t ping[] = {'b', 'w'};
+        rc = send_frame(stream, 9, ping, sizeof(ping));
+        if (rc == DAWAN_OK) { waiting_pong = 1; heartbeat_deadline = now + 5500; }
+    } else if (phase == END_FRAME) {
+        static const uint8_t normal[] = {3, 232};
+        rc = send_frame(stream, 8, normal, sizeof(normal));
+        if (rc == DAWAN_OK) phase = END_WAIT;
+    } else if (phase == END_STREAM) {
+        rc = operation(stream, DAWAN_STREAM_CLOSE, "", NULL, 0);
+        if (rc == DAWAN_OK) phase = END_RESULT;
+    }
+    if (rc != DAWAN_OK && rc != DAWAN_BUSY) retire_error = 1;
+    return updated ? LIVE_UPDATED : LIVE_WAITING;
+}
