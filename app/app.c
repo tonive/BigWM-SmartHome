@@ -1,0 +1,398 @@
+#include "dawan_services.h"
+#include "ha.h"
+
+__attribute__((section(".dawan"), used, retain))
+static const dawan_module_info module = {
+    DAWAN_MODULE_MAGIC, sizeof(dawan_module_info), DAWAN_ABI_APP, 3, {0}
+};
+
+enum page { STARTING, SETUP, DASHBOARD };
+enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, READ_LIST, SET_STATE, VERIFY_STATE };
+enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
+              PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL,
+              KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230 };
+enum { VISIBLE_ROWS = 6 };
+
+static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
+static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
+static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + 20];
+static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
+static uint8_t response[65536];
+static ha_entity entities[HA_ENTITY_LIMIT], staging[HA_ENTITY_LIMIT];
+static dawan_ui_node nodes[84];
+static enum page page;
+static enum operation active, next;
+static uint32_t revision;
+static uint64_t job_id, refresh_at, now;
+static unsigned count, first, favorite_count, failures, node_count;
+static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on;
+static const char *notice, *endpoint_key;
+
+static void wipe(volatile void *buffer, size_t size) {
+    volatile uint8_t *at = buffer;
+    while (size--) *at++ = 0;
+}
+
+void *memcpy(void *destination, const void *source, size_t size) {
+    volatile uint8_t *to = destination;
+    const volatile uint8_t *from = source;
+    for (size_t i = 0; i < size; ++i) to[i] = from[i];
+    return destination;
+}
+
+void *memset(void *destination, int value, size_t size) {
+    volatile uint8_t *to = destination;
+    for (size_t i = 0; i < size; ++i) to[i] = (uint8_t)value;
+    return destination;
+}
+
+static unsigned length(const char *text) {
+    unsigned size = 0;
+    while (text[size]) ++size;
+    return size;
+}
+
+static char *copy(char *to, const char *from) {
+    while (*from) *to++ = *from++;
+    *to = 0;
+    return to;
+}
+
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+static void status(const char *message) {
+    notice = message;
+    dirty = 1;
+}
+
+static void label(int x, int y, int width, int height, int size, const char *text, unsigned action) {
+    dawan_ui_node *n = &nodes[node_count++];
+    wipe(n, sizeof(*n));
+    n->size = sizeof(*n);
+    n->kind = DAWAN_LABEL;
+    n->x = x; n->y = y; n->width = width; n->height = height;
+    n->pixels = size; n->opacity = 255; n->foreground = 0xe6eef7;
+    if (action) {
+        n->action = action;
+        n->flags = DAWAN_CLICKABLE;
+        n->background = 0x263d54;
+        n->radius = 5;
+    }
+    copy(n->text, text);
+}
+
+static int favorite_index(const char *id) {
+    for (unsigned i = 0; i < favorite_count; ++i) if (same(favorite_ids[i], id)) return (int)i;
+    return -1;
+}
+
+static unsigned rendered_count(void) {
+    if (!favorites_only) return count;
+    unsigned total = 0;
+    for (unsigned i = 0; i < count; ++i) total += favorite_index(entities[i].id) >= 0;
+    return total;
+}
+
+static void render_dashboard(void) {
+    label(20, 88, 155, 34, 19, "Settings", SETTINGS);
+    label(185, 88, 155, 34, 19, "Refresh", REFRESH);
+    label(350, 88, 218, 34, 19, favorites_only ? "All entities" : "Favorites", SHOW_FAVORITES);
+    if (selected >= 0 && (unsigned)selected < count) {
+        const ha_entity *entity = &entities[selected];
+        label(20, 150, 760, 45, 25, entity->name[0] ? entity->name : entity->id, 0);
+        label(20, 210, 760, 38, 20, requested_on ? "Switch this entity on?" : "Switch this entity off?", 0);
+        label(20, 285, 160, 46, 21, "Cancel", CANCEL_CONTROL);
+        label(190, 285, 180, 46, 21, "Confirm", CONFIRM_CONTROL);
+        return;
+    }
+    unsigned visible = 0, skip = first, total = rendered_count();
+    if (!total) label(20, 160, 740, 45, 22, favorites_only ? "No favorites yet." : "No supported entities loaded.", 0);
+    for (unsigned i = 0; i < count && visible < VISIBLE_ROWS; ++i) {
+        ha_entity *entity = &entities[i];
+        int favorite = favorite_index(entity->id);
+        if (favorites_only && favorite < 0) continue;
+        if (skip) { --skip; continue; }
+        int y = 135 + (int)visible++ * 45;
+        label(20, y, 485, 40, 20, entity->name[0] ? entity->name : entity->id, 0);
+        label(513, y, 152, 40, 19, entity->state,
+              online && active == IDLE && next != VERIFY_STATE && ha_service(entity) ? ENTITY_BASE + i : 0);
+        label(673, y, 107, 40, 17, favorite >= 0 ? "Unstar" : "Star", FAVORITE_BASE + i);
+    }
+    if (first) label(20, 426, 160, 39, 19, "Previous", PREVIOUS);
+    if (first + VISIBLE_ROWS < total) label(189, 426, 160, 39, 19, "Next", NEXT);
+    if (limited) label(380, 426, 390, 39, 18, "Showing up to 64 supported entities.", 0);
+}
+
+static void render(const dawan_app_host *host) {
+    node_count = 0;
+    dawan_ui_node *background = &nodes[node_count++];
+    wipe(background, sizeof(*background));
+    background->size = sizeof(*background);
+    background->kind = DAWAN_BOX;
+    background->width = 800; background->height = 480;
+    background->background = 0x111d2a; background->opacity = 255;
+    label(20, 13, 760, 35, 27, "BigWM Smart Home", 0);
+    label(20, 53, 760, 32, 18, notice, 0);
+    if (page == SETUP) {
+        label(20, 86, 174, 34, 19, "HTTPS address", EDIT_ENDPOINT);
+        label(204, 86, 159, 34, 19, "Access token", EDIT_TOKEN);
+        label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "Token entered (hidden)" : "Enter token (hidden)") : endpoint, 0);
+        for (unsigned i = 0; keys[i]; ++i) {
+            char key[] = {keys[i], 0};
+            label(20 + (int)(i % 13) * 59, 167 + (int)(i / 13) * 43, 53, 39, 19, key, KEY_BASE + i);
+        }
+        label(20, 429, 160, 37, 19, "Backspace", BACKSPACE);
+        label(190, 429, 115, 37, 19, "Clear", CLEAR);
+        if (next == IDLE && active == IDLE) label(550, 429, 228, 37, 19, "Connect", CONNECT);
+    } else if (page == DASHBOARD) {
+        render_dashboard();
+    }
+    if (host->ui.present(host->ui.base.instance, revision + 1, nodes, node_count) == DAWAN_OK) {
+        ++revision;
+        dirty = 0;
+    }
+}
+
+static void offline(const char *message) {
+    online = 0;
+    selected = -1;
+    if (failures < 4) ++failures;
+    refresh_at = now + ha_refresh_delay(failures);
+    status(message);
+}
+
+static void submit(const dawan_app_host *host) {
+    const enum operation op = next;
+    if (op == IDLE) return;
+    dawan_job job = {
+        .size = sizeof(job), .kind = DAWAN_HTTP, .timeout_ms = 6500, .response_limit = sizeof(response),
+        .generation = host->ui.base.instance, .id = ++job_id,
+        .url = "", .method = "", .header_name = "", .header_value = "", .key = ""
+    };
+    if (op == HOST_INFO || op == LOAD_ENDPOINT || op == SAVE_ENDPOINT) {
+        job.kind = op == HOST_INFO ? DAWAN_HOST_INFO : op == LOAD_ENDPOINT ? DAWAN_KV_GET : DAWAN_KV_PUT;
+        if (op != HOST_INFO) job.key = endpoint_key;
+        if (op == SAVE_ENDPOINT) {
+            job.body = (const uint8_t *)endpoint;
+            job.bytes = length(endpoint);
+        }
+    } else {
+        char *route = copy(request_url, endpoint);
+        job.url = request_url;
+        job.method = "GET";
+        job.header_name = "Authorization";
+        job.header_value = authorization;
+        if (op == READ_LIST) copy(route, "/api/states");
+        if (op == VERIFY_STATE) copy(copy(route, "/api/states/"), entities[selected].id);
+        if (op == SET_STATE) {
+            const char *domain = ha_service(&entities[selected]);
+            if (!domain) { next = IDLE; selected = -1; status("Entity cannot be controlled."); return; }
+            copy(copy(copy(route, "/api/services/"), domain), requested_on ? "/turn_on" : "/turn_off");
+            copy(copy(copy(body, "{\"entity_id\":\""), entities[selected].id), "\"}");
+            job.method = "POST";
+            job.body = (const uint8_t *)body;
+            job.bytes = length(body);
+        }
+    }
+    int rc = host->jobs->submit(host->ui.base.instance, &job);
+    next = IDLE;
+    if (rc == DAWAN_OK) {
+        active = op;
+        dirty = 1;
+    } else if (op == READ_LIST || op == SET_STATE || op == VERIFY_STATE) {
+        offline(op == SET_STATE ? "Control was not submitted. Refreshing connection." :
+                "Request unavailable. Waiting to refresh.");
+    } else if (op == LOAD_ENDPOINT) {
+        page = SETUP;
+        status("Enter Home Assistant HTTPS address and token.");
+    } else if (op == HOST_INFO) {
+        status("OneOS network services unavailable.");
+    } else {
+        status("Connected. Address could not be saved.");
+    }
+}
+
+static void poll(const dawan_app_host *host) {
+    dawan_result result = {.size = sizeof(result)};
+    const uint64_t instance = host->ui.base.instance;
+    int rc = host->jobs->poll(instance, &result, response, sizeof(response));
+    if (rc == DAWAN_BUSY) return;
+    if (rc == DAWAN_OK && (result.generation != instance || result.id != job_id)) return;
+    enum operation op = active;
+    active = IDLE;
+    int valid = rc == DAWAN_OK && result.kind == DAWAN_DONE && result.result == DAWAN_OK &&
+                result.bytes <= sizeof(response);
+    if (op == HOST_INFO) {
+        int environment = valid ? ha_environment(response, result.bytes) : 0;
+        if (environment) {
+            endpoint_key = environment == 1 ? "ha_prod_origin" : "ha_test_origin";
+            next = LOAD_ENDPOINT;
+        } else status("Required OneOS services are unavailable.");
+    } else if (op == LOAD_ENDPOINT) {
+        if (valid && result.bytes && result.bytes < sizeof(endpoint)) {
+            memcpy(endpoint, response, result.bytes);
+            endpoint[result.bytes] = 0;
+            if (!ha_endpoint_valid(endpoint)) wipe(endpoint, sizeof(endpoint));
+        }
+        page = SETUP;
+        edit_token = endpoint[0] != 0;
+        status("Enter Home Assistant HTTPS address and token.");
+    } else if (op == SAVE_ENDPOINT) {
+        if (!valid) status("Connected. Address could not be saved.");
+    } else if (result.status == 401 || result.status == 403) {
+        wipe(authorization, sizeof(authorization));
+        page = SETUP;
+        online = 0;
+        edit_token = 1;
+        selected = -1;
+        status("Access rejected. Enter a valid Home Assistant token.");
+    } else if (op == READ_LIST) {
+        unsigned parsed;
+        int partial;
+        if (valid && result.status == 200 && ha_read_entities(response, result.bytes, staging, &parsed, &partial)) {
+            memcpy(entities, staging, parsed * sizeof(*entities));
+            count = parsed;
+            limited = partial;
+            if (first >= rendered_count()) first = 0;
+            page = DASHBOARD;
+            online = 1;
+            failures = 0;
+            refresh_at = now + ha_refresh_delay(0);
+            if (save_endpoint) { next = SAVE_ENDPOINT; save_endpoint = 0; }
+            status("Connected via HTTPS");
+        } else {
+            offline(result.bytes >= sizeof(response) ? "HA reply exceeds 64 KiB. Controls paused." :
+                    "Entity read failed. Controls paused.");
+        }
+    } else if (op == SET_STATE) {
+        if (valid && result.status == 200) next = VERIFY_STATE;
+        else {
+            /* A failed write response does not prove that the server ignored the command. */
+            offline("Control unconfirmed. Waiting to read current state.");
+            next = READ_LIST;
+        }
+    } else if (op == VERIFY_STATE) {
+        ha_entity entity;
+        if (valid && result.status == 200 && ha_read_entity(response, result.bytes, &entity) &&
+            same(entity.id, entities[selected].id)) {
+            memcpy(&entities[selected], &entity, sizeof(entity));
+            selected = -1;
+            refresh_at = now + ha_refresh_delay(0);
+            status(same(entity.state, requested_on ? "on" : "off") ? "State verified." :
+                   "Home Assistant reported a different state.");
+        } else {
+            offline("Control unconfirmed. Waiting to read current state.");
+        }
+    }
+    wipe(response, sizeof(response));
+    dirty = 1;
+}
+
+static void handle(unsigned action) {
+    if (page == SETUP && active == IDLE && next == IDLE) {
+        char *field = edit_token ? authorization + 7 : endpoint;
+        unsigned capacity = edit_token ? sizeof(authorization) - 7 : sizeof(endpoint);
+        if (action == EDIT_ENDPOINT || action == EDIT_TOKEN) edit_token = action == EDIT_TOKEN;
+        else if (action == BACKSPACE) { unsigned n = length(field); if (n) field[n - 1] = 0; }
+        else if (action == CLEAR) wipe(field, capacity);
+        else if (action >= KEY_BASE && action < KEY_BASE + sizeof(keys) - 1) {
+            unsigned n = length(field);
+            if (n + 1 < capacity) { field[n] = keys[action - KEY_BASE]; field[n + 1] = 0; }
+        } else if (action == CONNECT) {
+            if (!ha_endpoint_valid(endpoint)) status("Use https://host with an optional port.");
+            else if (!ha_token_valid(authorization + 7)) status("Enter a valid Home Assistant access token.");
+            else {
+                static const char prefix[] = "Bearer ";
+                for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
+                page = DASHBOARD;
+                count = first = failures = 0;
+                online = 0;
+                selected = -1;
+                next = READ_LIST;
+                save_endpoint = 1;
+                status("Connecting to Home Assistant...");
+            }
+        }
+        dirty = 1;
+    } else if (page == DASHBOARD) {
+        if (active == SET_STATE || active == VERIFY_STATE || next == SET_STATE || next == VERIFY_STATE) return;
+        if (action == SETTINGS && active == IDLE && next == IDLE) {
+            wipe(authorization, sizeof(authorization));
+            online = 0;
+            page = SETUP;
+            selected = -1;
+            status("Connection settings");
+        } else if (action == REFRESH && active == IDLE && next == IDLE) {
+            selected = -1;
+            next = READ_LIST;
+        } else if (action == SHOW_FAVORITES) {
+            favorites_only = !favorites_only;
+            selected = -1;
+            first = 0;
+        } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
+        else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
+        else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
+        else if (action == CONFIRM_CONTROL && selected >= 0 && online && active == IDLE && next == IDLE && now < refresh_at) {
+            next = SET_STATE;
+            status("Sending control request...");
+        } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && online && next == IDLE && active == IDLE) {
+            unsigned i = action - ENTITY_BASE;
+            if (ha_service(&entities[i]) && now < refresh_at) {
+                selected = (int)i;
+                requested_on = same(entities[i].state, "off");
+            }
+        } else if (action >= FAVORITE_BASE && action < FAVORITE_BASE + count) {
+            const char *id = entities[action - FAVORITE_BASE].id;
+            int index = favorite_index(id);
+            if (index >= 0) {
+                --favorite_count;
+                if ((unsigned)index != favorite_count) copy(favorite_ids[index], favorite_ids[favorite_count]);
+            } else if (favorite_count < HA_ENTITY_LIMIT) copy(favorite_ids[favorite_count++], id);
+            if (first >= rendered_count()) first = 0;
+        }
+        dirty = 1;
+    }
+}
+
+int32_t dawan_main(const dawan_host *base, uint32_t event) {
+    if (!base || base->abi != DAWAN_ABI_APP || base->size != sizeof(dawan_app_host)) return DAWAN_VERSION;
+    const dawan_app_host *host = (const dawan_app_host *)base;
+    if (!host->jobs || !host->jobs->submit || !host->jobs->poll || !host->jobs->cancel ||
+        !host->jobs->drained || !host->retire_ui || !host->ui.present || !host->ui.poll ||
+        !host->system) return DAWAN_VERSION;
+    if (event == DAWAN_STOP) {
+        host->jobs->cancel(base->instance, base->instance);
+        if (host->jobs->drained(base->instance, base->instance) != DAWAN_OK) return DAWAN_BUSY;
+        wipe(authorization, sizeof(authorization));
+        wipe(response, sizeof(response));
+        wipe(staging, sizeof(staging));
+        wipe(entities, sizeof(entities));
+        wipe(body, sizeof(body));
+        wipe(request_url, sizeof(request_url));
+        return host->retire_ui(base->instance);
+    }
+    if (event == DAWAN_START) {
+        revision = 0; job_id = 0; page = STARTING; active = IDLE; next = HOST_INFO;
+        selected = -1; online = 0; count = first = favorite_count = failures = 0;
+        edit_token = favorites_only = save_endpoint = limited = 0;
+        wipe(endpoint, sizeof(endpoint));
+        wipe(authorization, sizeof(authorization));
+        status("Starting OneOS services...");
+    }
+    dawan_system system = {.size = sizeof(system)};
+    if (host->system(base->instance, &system) == DAWAN_OK) now = system.monotonic_ms;
+    dawan_ui_event tap = {.size = sizeof(tap)};
+    if (host->ui.poll(base->instance, &tap) == DAWAN_OK && tap.revision == revision)
+        handle(tap.action);
+    if (active != IDLE) poll(host);
+    if (page == DASHBOARD && active == IDLE && next == IDLE && now >= refresh_at) {
+        selected = -1;
+        next = READ_LIST;
+    }
+    if (active == IDLE) submit(host);
+    if (dirty) render(host);
+    return DAWAN_OK;
+}

@@ -32,3 +32,11 @@ python "$sdk/tools/screenshot.py" --out .local/screen.png
 用 `tools/elf_console.py` 进行交互式设备诊断。启动请求、实际首屏、触屏操作和资源释放需要各自的证据。出现构建或设备错误时保留首条错误和匹配的产物，按 Skill 流程有界复验。
 
 官方仓库的整体再分发许可仍待确认。开发者从官方来源独立获取 Skill、SDK 和固件。公开项目只纳入原创材料及许可明确的资源。[兼容说明](https://gitee.com/dogbro/one-os_dev-skill/blob/main/docs/compatibility.md) · [第三方声明](https://gitee.com/dogbro/one-os_dev-skill/blob/main/THIRD_PARTY_NOTICES.md)
+## 构建应用主体
+
+在项目根目录使用此前配置的 `$sdk` 和 `$gcc`，输出路径使用新目录。应用地址与令牌从界面输入。
+
+```powershell
+python "$sdk/tools/build_elf.py" app --out .local/app-package --cc "$gcc"
+python "$sdk/skills/wanmo-app-dev/scripts/package_app.py" --kind elf --sdk-root "$sdk" --package .local/app-package --output .local/app-delivery
+```

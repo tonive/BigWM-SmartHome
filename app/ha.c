@@ -1,0 +1,234 @@
+#include "ha.h"
+
+typedef struct { const uint8_t *at, *end; } span;
+
+static int space(uint8_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+static void skip(span *s) { while (s->at < s->end && space(*s->at)) ++s->at; }
+static int alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static int digit(char c) { return c >= '0' && c <= '9'; }
+
+static int prefix(const char *text, const char *head) {
+    while (*head && *head == *text) { ++head; ++text; }
+    return !*head;
+}
+
+static int equals(span value, const char *text) {
+    while (value.at < value.end && *text && *value.at == (uint8_t)*text) { ++value.at; ++text; }
+    return value.at == value.end && !*text;
+}
+
+int ha_endpoint_valid(const char *endpoint) {
+    const char *const scheme = "https://";
+    if (!prefix(endpoint, scheme)) return 0;
+    const char *at = endpoint + 8;
+    unsigned label = 0;
+    char last = 0;
+    for (; *at && *at != ':'; ++at) {
+        if ((size_t)(at - endpoint) >= HA_ENDPOINT_SIZE - 1) return 0;
+        const char c = *at;
+        if (c == '.') {
+            if (!label || last == '-') return 0;
+            label = 0;
+        } else {
+            if ((!alpha(c) && !digit(c) && c != '-') || (!label && c == '-') || label == 63) return 0;
+            ++label;
+        }
+        last = c;
+    }
+    if (!label || last == '-') return 0;
+    if (!*at) return 1;
+    unsigned port = 0, digits = 0;
+    for (++at; *at; ++at) {
+        if (!digit(*at) || ++digits > 5 || (size_t)(at - endpoint) >= HA_ENDPOINT_SIZE - 1) return 0;
+        port = port * 10 + (unsigned)(*at - '0');
+    }
+    return port > 0 && port <= 65535;
+}
+
+int ha_token_valid(const char *token) {
+    unsigned segments = 0, length = 0, total = 0;
+    for (; *token; ++token) {
+        if (++total > 511) return 0;
+        if (*token == '.') {
+            if (!length) return 0;
+            ++segments;
+            length = 0;
+        } else {
+            if (!alpha(*token) && !digit(*token) && *token != '_' && *token != '-') return 0;
+            ++length;
+        }
+    }
+    return segments == 2 && length && total >= 32;
+}
+
+static int string(span *s) {
+    if (s->at == s->end || *s->at++ != '"') return 0;
+    while (s->at < s->end) {
+        const uint8_t c = *s->at++;
+        if (c == '"') return 1;
+        if (c < 32) return 0;
+        if (c == '\\' && (s->at == s->end || *s->at++ < 32)) return 0;
+    }
+    return 0;
+}
+
+static int value(span *s, unsigned depth) {
+    skip(s);
+    if (s->at == s->end || depth > 24) return 0;
+    uint8_t first = *s->at;
+    if (first == '"') return string(s);
+    if (first == '{' || first == '[') {
+        uint8_t close = first == '{' ? '}' : ']';
+        ++s->at;
+        skip(s);
+        if (s->at < s->end && *s->at == close) { ++s->at; return 1; }
+        for (;;) {
+            if (first == '{') {
+                if (!string(s)) return 0;
+                skip(s);
+                if (s->at == s->end || *s->at++ != ':') return 0;
+            }
+            if (!value(s, depth + 1)) return 0;
+            skip(s);
+            if (s->at == s->end) return 0;
+            uint8_t c = *s->at++;
+            if (c == close) return 1;
+            if (c != ',') return 0;
+            skip(s);
+        }
+    }
+    const uint8_t *start = s->at;
+    while (s->at < s->end && !space(*s->at) && *s->at != ',' && *s->at != '}' && *s->at != ']') ++s->at;
+    return s->at != start;
+}
+
+static span member(span object, const char *name) {
+    span empty = {object.end, object.end};
+    skip(&object);
+    if (object.at == object.end || *object.at++ != '{') return empty;
+    skip(&object);
+    while (object.at < object.end && *object.at == '"') {
+        const uint8_t *key = object.at + 1;
+        if (!string(&object)) return empty;
+        int match = equals((span){key, object.at - 1}, name);
+        skip(&object);
+        if (object.at == object.end || *object.at++ != ':') return empty;
+        skip(&object);
+        const uint8_t *start = object.at;
+        if (!value(&object, 0)) return empty;
+        if (match) return (span){start, object.at};
+        skip(&object);
+        if (object.at == object.end || *object.at++ != ',') break;
+        skip(&object);
+    }
+    return empty;
+}
+
+int ha_environment(const uint8_t *json, size_t size) {
+    span object = {json, json + size};
+    if (!equals(member(object, "version"), "1") || !equals(member(object, "environment_version"), "1")) return 0;
+    span environment = member(object, "environment");
+    if (equals(environment, "\"production\"")) return 1;
+    return equals(environment, "\"test\"") ? 2 : 0;
+}
+
+static int text(span field, char *out, size_t limit, int strict) {
+    if (field.end - field.at < 2 || *field.at != '"') return 0;
+    ++field.at;
+    --field.end;
+    size_t n = 0;
+    while (field.at < field.end) {
+        uint8_t c = *field.at++;
+        if (c == '\\') {
+            if (strict || field.at == field.end) return 0;
+            c = *field.at++;
+            if (c == 'u') {
+                if (field.end - field.at < 4) return 0;
+                field.at += 4;
+                c = '?';
+            } else if (c == 'n' || c == 'r' || c == 't' || c == 'b' || c == 'f') c = ' ';
+        }
+        unsigned bytes = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (bytes - 1 > (size_t)(field.end - field.at)) return 0;
+        if (n + bytes >= limit) {
+            if (strict) return 0;
+            break;
+        }
+        out[n++] = (char)c;
+        while (--bytes) out[n++] = (char)*field.at++;
+    }
+    out[n] = 0;
+    return n != 0;
+}
+
+static int supported(const char *id) {
+    return prefix(id, "light.") || prefix(id, "switch.") || prefix(id, "fan.") ||
+           prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.");
+}
+
+static int entity_from(span object, ha_entity *entity) {
+    if (!text(member(object, "entity_id"), entity->id, sizeof(entity->id), 1) ||
+        !text(member(object, "state"), entity->state, sizeof(entity->state), 0) ||
+        !supported(entity->id)) return 0;
+    for (const char *c = entity->id; *c; ++c)
+        if (!(*c >= 'a' && *c <= 'z') && !digit(*c) && *c != '.' && *c != '_') return 0;
+    if (!text(member(member(object, "attributes"), "friendly_name"), entity->name, sizeof(entity->name), 0))
+        entity->name[0] = 0;
+    return 1;
+}
+
+int ha_read_entity(const uint8_t *json, size_t size, ha_entity *entity) {
+    span object = {json, json + size}, input = object;
+    if (!value(&input, 0)) return 0;
+    skip(&input);
+    return input.at == input.end && entity_from(object, entity);
+}
+
+int ha_read_entities(const uint8_t *json, size_t size, ha_entity list[HA_ENTITY_LIMIT],
+                     unsigned *count, int *limited) {
+    span input = {json, json + size};
+    skip(&input);
+    if (input.at == input.end || *input.at++ != '[') return 0;
+    unsigned used = 0;
+    int overflow = 0;
+    skip(&input);
+    if (input.at < input.end && *input.at != ']') {
+        for (;;) {
+            const uint8_t *start = input.at;
+            if (!value(&input, 0)) return 0;
+            ha_entity entity;
+            if (entity_from((span){start, input.at}, &entity)) {
+                if (used < HA_ENTITY_LIMIT) list[used++] = entity;
+                else overflow = 1;
+            }
+            skip(&input);
+            if (input.at == input.end || *input.at != ',') break;
+            ++input.at;
+            skip(&input);
+        }
+    }
+    if (input.at == input.end || *input.at++ != ']') return 0;
+    skip(&input);
+    if (input.at != input.end) return 0;
+    *count = used;
+    *limited = overflow;
+    return 1;
+}
+
+const char *ha_service(const ha_entity *entity) {
+    const char *end = entity->state;
+    while (*end) ++end;
+    const span state = {(const uint8_t *)entity->state, (const uint8_t *)end};
+    if (!equals(state, "on") && !equals(state, "off")) return 0;
+    if (prefix(entity->id, "light.")) return "light";
+    if (prefix(entity->id, "switch.")) return "switch";
+    if (prefix(entity->id, "fan.")) return "fan";
+    if (prefix(entity->id, "input_boolean.")) return "input_boolean";
+    return 0;
+}
+
+uint32_t ha_refresh_delay(unsigned failures) {
+    if (!failures) return 5000;
+    if (failures > 4) failures = 4;
+    return 2000u << (failures - 1);
+}

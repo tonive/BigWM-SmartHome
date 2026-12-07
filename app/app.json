@@ -1,0 +1,10 @@
+{
+  "app_id": "bigwm_smart_home",
+  "abi": "0x00010002",
+  "sources": ["app.c", "ha.c"],
+  "required_host_features": [
+    "host-info-v1",
+    "service-environment-v1",
+    "registered-network-grants-v1"
+  ]
+}

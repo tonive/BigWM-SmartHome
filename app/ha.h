@@ -1,0 +1,23 @@
+#ifndef BIGWM_HA_H
+#define BIGWM_HA_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { HA_ENDPOINT_SIZE = 192, HA_ENTITY_LIMIT = 64, HA_ENTITY_ID_SIZE = 96 };
+typedef struct {
+    char id[HA_ENTITY_ID_SIZE];
+    char name[82];
+    char state[35];
+} ha_entity;
+
+int ha_endpoint_valid(const char *endpoint);
+int ha_token_valid(const char *token);
+int ha_environment(const uint8_t *json, size_t size);
+int ha_read_entities(const uint8_t *json, size_t size, ha_entity list[HA_ENTITY_LIMIT],
+                     unsigned *count, int *limited);
+int ha_read_entity(const uint8_t *json, size_t size, ha_entity *entity);
+const char *ha_service(const ha_entity *entity);
+uint32_t ha_refresh_delay(unsigned failures);
+
+#endif
