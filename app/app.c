@@ -12,11 +12,15 @@ enum page { STARTING, SETUP, PAIRING, DASHBOARD };
 enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, READ_LIST, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
+              SEARCH, SEARCH_DONE, NEXT_CATEGORY,
               KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230 };
 enum { VISIBLE_ROWS = 6 };
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
+static const char *const categories[] = {"All types", "Lights", "Switches", "Fans", "Sensors", "Binary sensors", "Test helpers"};
+static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean."};
 static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
+static char query[64];
 static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + 20];
 static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
 static uint8_t response[65536];
@@ -25,10 +29,11 @@ static dawan_ui_node nodes[PAIR_TILE_COUNT + 8];
 static enum page page;
 static enum operation active, next;
 static uint32_t revision;
-static uint64_t job_id, refresh_at, live_retry_at, catalog_at, now;
+static uint64_t job_id, refresh_at, live_retry_at, catalog_at, control_note_until, now;
 static unsigned count, first, favorite_count, failures, node_count;
 static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on, frame_ready;
-static int settings_pending;
+static int settings_pending, search_editor;
+static unsigned category;
 static const char *notice, *endpoint_key;
 
 static void wipe(volatile void *buffer, size_t size) {
@@ -92,17 +97,51 @@ static int favorite_index(const char *id) {
     return -1;
 }
 
+static char fold(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c; }
+
+static int contains(const char *text, const char *pattern) {
+    if (!*pattern) return 1;
+    for (; *text; ++text) {
+        const char *at = text, *key = pattern;
+        while (*key && *at && fold(*key) == fold(*at)) { ++key; ++at; }
+        if (!*key) return 1;
+    }
+    return 0;
+}
+
+static int matches_filters(const ha_entity *entity) {
+    if (favorites_only && favorite_index(entity->id) < 0) return 0;
+    const char *id = entity->id, *domain = domains[category];
+    while (*domain && *domain == *id) { ++domain; ++id; }
+    return !*domain && (contains(entity->id, query) || contains(entity->name, query));
+}
+
 static unsigned rendered_count(void) {
-    if (!favorites_only) return count;
     unsigned total = 0;
-    for (unsigned i = 0; i < count; ++i) total += favorite_index(entities[i].id) >= 0;
+    for (unsigned i = 0; i < count; ++i) total += matches_filters(&entities[i]);
     return total;
 }
 
+static void keyboard(void) {
+    for (unsigned i = 0; keys[i]; ++i) {
+        char key[] = {keys[i], 0};
+        label(20 + (int)(i % 13) * 59, 167 + (int)(i / 13) * 43, 53, 39, 19, key, KEY_BASE + i);
+    }
+    label(20, 429, 160, 37, 19, "Backspace", BACKSPACE);
+    label(190, 429, 115, 37, 19, "Clear", CLEAR);
+}
+
 static void render_dashboard(void) {
+    if (search_editor) {
+        label(20, 100, 760, 38, 22, query[0] ? query : "Search by name or entity ID", 0);
+        keyboard();
+        label(550, 429, 228, 37, 19, "Show results", SEARCH_DONE);
+        return;
+    }
     label(20, 88, 155, 34, 19, "Settings", SETTINGS);
     label(185, 88, 155, 34, 19, "Refresh", REFRESH);
     label(350, 88, 218, 34, 19, favorites_only ? "All entities" : "Favorites", SHOW_FAVORITES);
+    label(580, 88, 198, 34, 19, query[0] ? "Edit search" : "Search", SEARCH);
     if (selected >= 0 && (unsigned)selected < count) {
         const ha_entity *entity = &entities[selected];
         label(20, 150, 760, 45, 25, entity->name[0] ? entity->name : entity->id, 0);
@@ -112,11 +151,11 @@ static void render_dashboard(void) {
         return;
     }
     unsigned visible = 0, skip = first, total = rendered_count();
-    if (!total) label(20, 160, 740, 45, 22, favorites_only ? "No favorites yet." : "No supported entities loaded.", 0);
+    if (!total) label(20, 160, 740, 45, 22, count ? "No matching entities." : "No supported entities loaded.", 0);
     for (unsigned i = 0; i < count && visible < VISIBLE_ROWS; ++i) {
         ha_entity *entity = &entities[i];
         int favorite = favorite_index(entity->id);
-        if (favorites_only && favorite < 0) continue;
+        if (!matches_filters(entity)) continue;
         if (skip) { --skip; continue; }
         int y = 135 + (int)visible++ * 45;
         label(20, y, 485, 40, 20, entity->name[0] ? entity->name : entity->id, 0);
@@ -126,7 +165,8 @@ static void render_dashboard(void) {
     }
     if (first) label(20, 426, 160, 39, 19, "Previous", PREVIOUS);
     if (first + VISIBLE_ROWS < total) label(189, 426, 160, 39, 19, "Next", NEXT);
-    if (limited) label(380, 426, 390, 39, 18, "Showing up to 64 supported entities.", 0);
+    if (limited) label(360, 426, 218, 39, 18, "List capped at 64.", 0);
+    label(590, 426, 188, 39, 19, categories[category], NEXT_CATEGORY);
 }
 
 static void render(const dawan_app_host *host) {
@@ -144,12 +184,7 @@ static void render(const dawan_app_host *host) {
         label(204, 86, 159, 34, 19, "Access token", EDIT_TOKEN);
         if (next == IDLE && active == IDLE) label(530, 86, 248, 34, 19, "Set up from PC", PAIR_FROM_PC);
         label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "Token entered (hidden)" : "Enter token (hidden)") : endpoint, 0);
-        for (unsigned i = 0; keys[i]; ++i) {
-            char key[] = {keys[i], 0};
-            label(20 + (int)(i % 13) * 59, 167 + (int)(i / 13) * 43, 53, 39, 19, key, KEY_BASE + i);
-        }
-        label(20, 429, 160, 37, 19, "Backspace", BACKSPACE);
-        label(190, 429, 115, 37, 19, "Clear", CLEAR);
+        keyboard();
         if (next == IDLE && active == IDLE) label(550, 429, 228, 37, 19, "Connect", CONNECT);
     } else if (page == PAIRING) {
         if (pair_show_frame(nodes + node_count)) node_count += PAIR_TILE_COUNT;
@@ -166,9 +201,14 @@ static void render(const dawan_app_host *host) {
 static void offline(const char *message) {
     online = 0;
     selected = -1;
+    control_note_until = 0;
     if (failures < 4) ++failures;
     refresh_at = now + ha_refresh_delay(failures);
     status(message);
+}
+
+static void report(const dawan_host *base, unsigned code, const char *text) {
+    if (base->report) base->report(base->instance, code, text, length(text));
 }
 
 static int state_current(void) {
@@ -181,6 +221,7 @@ static void enter_settings(void) {
     page = SETUP;
     selected = -1;
     settings_pending = 0;
+    search_editor = 0;
     status("Connection settings");
 }
 
@@ -283,7 +324,7 @@ static void poll(const dawan_app_host *host) {
             refresh_at = now + ha_refresh_delay(0);
             catalog_at = now + 120000;
             if (save_endpoint) { next = SAVE_ENDPOINT; save_endpoint = 0; }
-            status("Connected via HTTPS");
+            if (now >= control_note_until) status("Connected via HTTPS");
         } else {
             offline(result.bytes >= sizeof(response) ? "HA reply exceeds 64 KiB. Controls paused." :
                     "Entity read failed. Controls paused.");
@@ -302,8 +343,10 @@ static void poll(const dawan_app_host *host) {
             memcpy(&entities[selected], &entity, sizeof(entity));
             selected = -1;
             refresh_at = now + ha_refresh_delay(0);
-            status(same(entity.state, requested_on ? "on" : "off") ? "State verified." :
-                   "Home Assistant reported a different state.");
+            int verified = same(entity.state, requested_on ? "on" : "off");
+            control_note_until = now + 20000;
+            status(verified ? "State verified." : "Home Assistant reported a different state.");
+            report(&host->ui.base, verified ? 7901 : 7902, verified ? "Control state verified" : "Control state differed");
         } else {
             offline("Control unconfirmed. Waiting to read current state.");
         }
@@ -319,10 +362,23 @@ static void connect_to_ha(void) {
     count = first = failures = 0;
     online = 0;
     live_retry_at = 0;
+    control_note_until = 0;
+    category = 0;
+    search_editor = 0;
+    query[0] = 0;
     selected = -1;
     next = READ_LIST;
     save_endpoint = 1;
     status("Connecting to Home Assistant...");
+}
+
+static void edit_field(char *field, unsigned capacity, unsigned action) {
+    if (action == CLEAR) wipe(field, capacity);
+    else if (action == BACKSPACE) { unsigned n = length(field); if (n) field[n - 1] = 0; }
+    else if (action >= KEY_BASE && action < KEY_BASE + sizeof(keys) - 1) {
+        unsigned n = length(field);
+        if (n + 1 < capacity) { field[n] = keys[action - KEY_BASE]; field[n + 1] = 0; }
+    }
 }
 
 static void handle(const dawan_streaming_host *stream, unsigned action) {
@@ -340,19 +396,22 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 status("Confirm local pairing on this screen.");
             } else status("Secure pairing unavailable.");
         } else if (action == EDIT_ENDPOINT || action == EDIT_TOKEN) edit_token = action == EDIT_TOKEN;
-        else if (action == BACKSPACE) { unsigned n = length(field); if (n) field[n - 1] = 0; }
-        else if (action == CLEAR) wipe(field, capacity);
-        else if (action >= KEY_BASE && action < KEY_BASE + sizeof(keys) - 1) {
-            unsigned n = length(field);
-            if (n + 1 < capacity) { field[n] = keys[action - KEY_BASE]; field[n + 1] = 0; }
-        } else if (action == CONNECT) {
+        else if (action == CONNECT) {
             if (!ha_endpoint_valid(endpoint)) status("Use https://host with an optional port.");
             else if (!ha_token_valid(authorization + 7)) status("Enter a valid Home Assistant access token.");
             else connect_to_ha();
-        }
+        } else edit_field(field, capacity, action);
         dirty = 1;
     } else if (page == DASHBOARD) {
         if (active == SET_STATE || active == VERIFY_STATE || next == SET_STATE || next == VERIFY_STATE) return;
+        if (search_editor) {
+            if (action == SEARCH_DONE) {
+                search_editor = 0;
+                first = 0;
+            } else edit_field(query, sizeof(query), action);
+            dirty = 1;
+            return;
+        }
         if (action == SETTINGS && active == IDLE && next == IDLE) {
             if (live_active()) {
                 selected = -1;
@@ -364,6 +423,13 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             next = READ_LIST;
         } else if (action == SHOW_FAVORITES) {
             favorites_only = !favorites_only;
+            selected = -1;
+            first = 0;
+        } else if (action == SEARCH) {
+            selected = -1;
+            search_editor = 1;
+        } else if (action == NEXT_CATEGORY) {
+            category = (category + 1) % (sizeof(categories) / sizeof(categories[0]));
             selected = -1;
             first = 0;
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
@@ -414,6 +480,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         wipe(entities, sizeof(entities));
         wipe(body, sizeof(body));
         wipe(request_url, sizeof(request_url));
+        wipe(query, sizeof(query));
         return host->retire_ui(base->instance);
     }
     if (event == DAWAN_START) {
@@ -421,6 +488,10 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         selected = -1; online = 0; count = first = favorite_count = failures = 0;
         edit_token = favorites_only = save_endpoint = limited = 0;
         settings_pending = 0;
+        control_note_until = 0;
+        search_editor = 0;
+        category = 0;
+        query[0] = 0;
         wipe(endpoint, sizeof(endpoint));
         wipe(authorization, sizeof(authorization));
         pair_clear();
@@ -456,7 +527,10 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
             int was_ready = live_ready();
             int result = live_tick(stream, endpoint, authorization + 7, entities, count, now, next != IDLE || settings_pending);
             if (result == LIVE_UPDATED) {
-                if (!was_ready && live_ready()) status("Connected - live updates");
+                if (!was_ready && live_ready()) {
+                    if (now >= control_note_until) status("Connected - live updates");
+                    report(base, 7911, "Live subscription ready");
+                }
                 dirty = 1;
             } else if (result == LIVE_BLOCKED) {
                 next = IDLE;
@@ -469,6 +543,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
                 next = IDLE;
                 offline("Live connection lost. Retrying over HTTPS...");
                 live_retry_at = now + 10000;
+                report(base, 7910, "Live connection lost");
             }
             if (!live_active() && settings_pending && page == DASHBOARD) enter_settings();
         } else if (next == IDLE) {
@@ -481,6 +556,10 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         }
     }
     if (active == IDLE && !live_active()) submit(host);
+    if (page == DASHBOARD && live_ready() && control_note_until && now >= control_note_until) {
+        control_note_until = 0;
+        status("Connected - live updates");
+    }
     if (dirty) render(host);
     return DAWAN_OK;
 }
