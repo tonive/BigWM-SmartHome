@@ -15,15 +15,17 @@ enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
               KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314,
-              LIGHT_SETTING = 315, COVER_OPEN = 320, COVER_CLOSE, COVER_STOP, COVER_STOP_WHILE_MOVING };
+              LIGHT_SETTING = 315, COVER_OPEN = 320, COVER_CLOSE, COVER_STOP, COVER_STOP_WHILE_MOVING,
+              CLIMATE_DOWN, CLIMATE_UP, CLIMATE_MODE_BASE = 330 };
 enum { VISIBLE_ROWS = 6 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
 enum light_setting { LIGHT_LEVEL, LIGHT_KELVIN, LIGHT_COLOR };
+enum climate_change { CLIMATE_NONE, CLIMATE_TEMPERATURE, CLIMATE_MODE };
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
 static const char search_keys[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
-static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关", "场景", "窗帘"};
-static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean.", "scene.", "cover."};
+static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关", "场景", "窗帘", "空调"};
+static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean.", "scene.", "cover.", "climate."};
 static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
 static char query[64];
 static char control_target[HA_ENTITY_ID_SIZE];
@@ -48,12 +50,16 @@ static unsigned requested_level;
 static unsigned requested_kelvin, requested_color;
 static unsigned cover_command, cover_position;
 static uint64_t cover_read_at, cover_deadline;
+static enum climate_change climate_change;
+static unsigned climate_mode;
+static int climate_value;
 static enum light_setting light_setting;
 static int requested_fan, requested_oscillation;
 static const unsigned brightness_presets[] = {25, 50, 75, 100};
 static const char *const brightness_labels[] = {"25%", "50%", "75%", "100%"};
 static const unsigned colors[] = {0xff0000, 0x00ff00, 0x0000ff, 0xff00ff};
 static const char *const color_labels[] = {"红色", "绿色", "蓝色", "紫色"};
+static const char *const climate_labels[] = {"关闭", "制热", "制冷", "冷热范围", "自动", "除湿", "送风"};
 static const char *notice, *endpoint_key, *favorites_key;
 
 static void wipe(volatile void *buffer, size_t size) {
@@ -90,6 +96,17 @@ static char *digits(char *out, unsigned value) {
     unsigned scale = 1;
     while (value / scale >= 10) scale *= 10;
     for (; scale; scale /= 10) *out++ = (char)('0' + (value / scale) % 10);
+    *out = 0;
+    return out;
+}
+
+static char *temperature_text(char *out, int value) {
+    if (value == HA_TEMP_UNKNOWN) return copy(out, "—");
+    if (value < 0) { *out++ = '-'; value = -value; }
+    out = digits(out, (unsigned)value / 100);
+    *out++ = '.';
+    *out++ = '0' + (value / 10) % 10;
+    *out++ = '0' + value % 10;
     *out = 0;
     return out;
 }
@@ -248,6 +265,10 @@ static const char *entity_state_label(const ha_entity *entity) {
         if (control_allowed(entity)) return "触发场景";
         return "从收藏中触发";
     }
+    if (ha_is_climate(entity)) {
+        for (unsigned i = 0; i < HA_CLIMATE_MODE_COUNT; ++i)
+            if (same(entity->state, ha_climate_mode(i))) return climate_labels[i];
+    }
     if (same(entity->state, "on")) return "已开启";
     if (same(entity->state, "off")) return "已关闭";
     if (same(entity->state, "open")) return "已打开";
@@ -296,7 +317,7 @@ static void render_control_result(void) {
     const uint32_t surface = 0x18212b;
     const char *message = feedback == CONTROL_PENDING ? "正在执行并等待回读" :
         feedback == CONTROL_VERIFIED ? (requested_scene ? "HA 已更新场景触发记录" :
-            cover_command ? "窗帘状态已核对" :
+            cover_command ? "窗帘状态已核对" : climate_change ? "空调参数已核对" :
             requested_oscillation >= 0 ? "摇头状态已核对" :
             requested_kelvin ? "色温已核对" : requested_color ? "颜色已核对" :
             requested_level ? (requested_fan ? "风速已核对" : "亮度已调整，回读一致") :
@@ -355,6 +376,40 @@ static void render_cover_confirmation(const ha_entity *entity) {
     }
 }
 
+static void render_climate_confirmation(const ha_entity *entity) {
+    const uint32_t surface = 0x18212b;
+    char data[112], change[70];
+    char *end = temperature_text(copy(data, "当前 "), entity->climate_current);
+    end = temperature_text(copy(end, "  /  设定 "), entity->climate_target);
+    copy(end, entity->climate_unit == 'C' ? " °C" : entity->climate_unit == 'F' ? " °F" : "（HA 单位）");
+    if (climate_change == CLIMATE_MODE) copy(copy(change, "将切换至 "), climate_labels[climate_mode]);
+    else if (climate_change == CLIMATE_TEMPERATURE) temperature_text(copy(change, "目标温度 "), climate_value);
+    else copy(change, "请选择目标温度或工作模式");
+    panel(100, 104, 600, 330, surface);
+    card_label(124, 120, 552, 40, 25, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
+    card_label(124, 161, 552, 32, 19, data, 0, surface, 0x94a3b8);
+    int target = climate_change == CLIMATE_TEMPERATURE ? climate_value : entity->climate_target;
+    if (ha_climate_temperature_available(entity)) {
+        if (target - entity->climate_step >= entity->climate_min) label(124, 194, 123, 44, 20, "降低温度", CLIMATE_DOWN);
+        if (target + entity->climate_step <= entity->climate_max) label(255, 194, 123, 44, 20, "提高温度", CLIMATE_UP);
+    }
+    unsigned visible = 0;
+    for (unsigned i = 0; i < HA_CLIMATE_MODE_COUNT; ++i) {
+        if (!(entity->climate_modes & (1u << i))) continue;
+        label(124 + (int)(visible % 4) * 140, 242 + (int)(visible / 4) * 48, 126, 43, 19,
+              climate_labels[i], CLIMATE_MODE_BASE + i);
+        if (climate_change == CLIMATE_MODE && climate_mode == i) nodes[node_count - 1].background = 0x1d3549;
+        ++visible;
+    }
+    card_label(124, 338, 552, 24, 18, change, 0, surface, 0x94a3b8);
+    label(124, 367, 264, 48, 21, "取消", CANCEL_CONTROL);
+    label(412, 367, 264, 48, 21, "确认", climate_change ? CONFIRM_CONTROL : 0);
+    if (climate_change) {
+        nodes[node_count - 1].background = 0x38bdf8;
+        nodes[node_count - 1].foreground = 0x0f141a;
+    }
+}
+
 static void render_dashboard(void) {
     if (feedback != CONTROL_NONE) {
         render_control_result();
@@ -368,6 +423,10 @@ static void render_dashboard(void) {
         const ha_entity *entity = &entities[selected];
         if (ha_is_cover(entity)) {
             render_cover_confirmation(entity);
+            return;
+        }
+        if (ha_is_climate(entity)) {
+            render_climate_confirmation(entity);
             return;
         }
         panel(100, 104, 600, 330, 0x18212b);
@@ -545,6 +604,19 @@ static int cover_target_reached(const ha_entity *entity) {
     }
 }
 
+static int permits_climate_change(const ha_entity *entity) {
+    if (climate_change == CLIMATE_MODE)
+        return climate_mode < HA_CLIMATE_MODE_COUNT && (entity->climate_modes & (1u << climate_mode));
+    return climate_change == CLIMATE_TEMPERATURE && ha_climate_temperature_available(entity) &&
+        climate_value >= entity->climate_min && climate_value <= entity->climate_max &&
+        (climate_value - entity->climate_target) % entity->climate_step == 0;
+}
+
+static int matches_climate_change(const ha_entity *entity) {
+    return climate_change == CLIMATE_MODE ? same(entity->state, ha_climate_mode(climate_mode)) :
+        entity->climate_target == climate_value;
+}
+
 static void choose_entity(unsigned index) {
     if (index >= count || active != IDLE || next != IDLE || !state_current() || !control_allowed(&entities[index])) return;
     selected = (int)index;
@@ -556,6 +628,9 @@ static void choose_entity(unsigned index) {
     requested_color = requested_kelvin = 0;
     cover_command = cover_position = 0;
     cover_read_at = cover_deadline = 0;
+    climate_change = CLIMATE_NONE;
+    climate_mode = 0;
+    climate_value = HA_TEMP_UNKNOWN;
     light_setting = LIGHT_LEVEL;
     wipe(scene_before, sizeof(scene_before));
     search_editor = 0;
@@ -608,7 +683,9 @@ static void submit(const dawan_app_host *host) {
                 status("此设备当前无法控制。");
                 return;
             }
-            const char *service = cover_command == HA_COVER_OPEN ? "/open_cover" :
+            const char *service = climate_change == CLIMATE_MODE ? "/set_hvac_mode" :
+                climate_change == CLIMATE_TEMPERATURE ? "/set_temperature" :
+                cover_command == HA_COVER_OPEN ? "/open_cover" :
                 cover_command == HA_COVER_CLOSE ? "/close_cover" :
                 cover_command == HA_COVER_STOP ? "/stop_cover" :
                 cover_command == HA_COVER_POSITION ? "/set_cover_position" :
@@ -617,7 +694,11 @@ static void submit(const dawan_app_host *host) {
                 requested_scene || requested_on || requested_level || requested_kelvin || requested_color ? "/turn_on" : "/turn_off";
             copy(copy(copy(route, "/api/services/"), domain), service);
             char *out = copy(copy(copy(body, "{\"entity_id\":\""), entities[selected].id), "\"");
-            if (cover_command == HA_COVER_POSITION) out = digits(copy(out, ",\"position\":"), cover_position);
+            if (climate_change == CLIMATE_MODE)
+                out = copy(copy(copy(out, ",\"hvac_mode\":\""), ha_climate_mode(climate_mode)), "\"");
+            else if (climate_change == CLIMATE_TEMPERATURE)
+                out = temperature_text(copy(out, ",\"temperature\":"), climate_value);
+            else if (cover_command == HA_COVER_POSITION) out = digits(copy(out, ",\"position\":"), cover_position);
             else if (requested_oscillation >= 0)
                 out = copy(copy(out, ",\"oscillating\":"), requested_oscillation ? "true" : "false");
             else if (requested_level)
@@ -749,6 +830,16 @@ static void poll(const dawan_app_host *host) {
             if (requested_scene) {
                 copy(scene_before, entity.state);
                 next = SET_STATE;
+            } else if (climate_change) {
+                if (!permits_climate_change(&entity)) {
+                    selected = -1;
+                    feedback = CONTROL_UNKNOWN;
+                    status("空调当前能力或温度范围已变化，未发送请求。");
+                } else if (matches_climate_change(&entity)) {
+                    selected = -1;
+                    feedback = CONTROL_VERIFIED;
+                    status("空调当前参数已与选择一致。");
+                } else next = SET_STATE;
             } else if (cover_command) {
                 if (!(entity.cover_features & cover_command)) {
                     selected = -1;
@@ -803,10 +894,12 @@ static void poll(const dawan_app_host *host) {
             selected = -1;
             refresh_at = now + ha_refresh_delay(0);
             int verified = same(entity.state, requested_on || requested_level || requested_kelvin || requested_color ? "on" : "off");
-            int missing_level = requested_oscillation >= 0 ? entity.oscillating < 0 :
+            int missing_level = climate_change == CLIMATE_TEMPERATURE ? entity.climate_target == HA_TEMP_UNKNOWN :
+                requested_oscillation >= 0 ? entity.oscillating < 0 :
                 requested_kelvin ? !entity.kelvin : requested_color ? entity.rgb < 0 :
                 requested_level && (requested_fan ? entity.fan_percentage : entity.brightness) < 0;
-            if (cover_command) verified = cover_target_reached(&entity);
+            if (climate_change) verified = matches_climate_change(&entity);
+            else if (cover_command) verified = cover_target_reached(&entity);
             else if (requested_scene)
                 verified = ha_scene_logged(&entity) && !same(entity.state, scene_before);
             else if (requested_oscillation >= 0)
@@ -945,7 +1038,23 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
         else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
-        else if (action >= COVER_OPEN && action <= COVER_STOP && selected >= 0 && ha_is_cover(&entities[selected])) {
+        else if ((action == CLIMATE_DOWN || action == CLIMATE_UP) && selected >= 0 &&
+                 ha_climate_temperature_available(&entities[selected])) {
+            const ha_entity *entity = &entities[selected];
+            int target = climate_change == CLIMATE_TEMPERATURE ? climate_value : entity->climate_target;
+            int next_value = target + (action == CLIMATE_UP ? entity->climate_step : -entity->climate_step);
+            if (next_value >= entity->climate_min && next_value <= entity->climate_max) {
+                climate_change = CLIMATE_TEMPERATURE;
+                climate_value = next_value;
+            }
+        } else if (action >= CLIMATE_MODE_BASE && action < CLIMATE_MODE_BASE + HA_CLIMATE_MODE_COUNT &&
+                   selected >= 0 && ha_is_climate(&entities[selected])) {
+            unsigned mode = action - CLIMATE_MODE_BASE;
+            if (entities[selected].climate_modes & (1u << mode)) {
+                climate_change = CLIMATE_MODE;
+                climate_mode = mode;
+            }
+        } else if (action >= COVER_OPEN && action <= COVER_STOP && selected >= 0 && ha_is_cover(&entities[selected])) {
             static const unsigned operations[] = {HA_COVER_OPEN, HA_COVER_CLOSE, HA_COVER_STOP};
             unsigned operation = operations[action - COVER_OPEN];
             if ((entities[selected].cover_features & operation) &&
@@ -983,7 +1092,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             const ha_entity *entity = &entities[selected];
             int fan_parameter = requested_fan && (requested_level || requested_oscillation >= 0);
             int light_color = requested_kelvin || requested_color;
-            int valid = requested_scene || (ha_is_cover(entity) ? (entity->cover_features & cover_command) != 0 :
+            int valid = requested_scene || (ha_is_climate(entity) ? permits_climate_change(entity) :
+                ha_is_cover(entity) ? (entity->cover_features & cover_command) != 0 :
                 fan_parameter ? permits_fan_parameter(entity) :
                 light_color ? permits_light_color(entity) :
                 requested_level ? entity->dimmable :
@@ -995,7 +1105,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 const ha_entity *entity = &entities[selected];
                 copy(control_target, entity->name[0] ? entity->name : entity->id);
                 feedback = CONTROL_PENDING;
-                next = requested_scene || cover_command || fan_parameter || light_color ? READ_CONTROL_START : SET_STATE;
+                next = requested_scene || cover_command || climate_change || fan_parameter || light_color ?
+                    READ_CONTROL_START : SET_STATE;
                 status("正在发送控制请求…");
             }
         } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
@@ -1054,6 +1165,9 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         requested_color = requested_kelvin = 0;
         cover_command = cover_position = 0;
         cover_read_at = cover_deadline = 0;
+        climate_change = CLIMATE_NONE;
+        climate_mode = 0;
+        climate_value = HA_TEMP_UNKNOWN;
         light_setting = LIGHT_LEVEL;
         requested_scene = requested_fan = 0;
         requested_oscillation = -1;

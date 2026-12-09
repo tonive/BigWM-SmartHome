@@ -53,6 +53,11 @@ static void update_entities(struct json_span block, ha_entity *entities, unsigne
             copy(entities[i].state, replacement);
             updated = 1;
         }
+        if (ha_is_climate(&entities[i])) {
+            struct json_span attributes = member(entry, "a");
+            if (attributes.length && ha_update_climate_readings(&entities[i], attributes.bytes, attributes.length))
+                updated = 1;
+        }
     }
 }
 

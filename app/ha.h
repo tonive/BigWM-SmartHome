@@ -6,6 +6,7 @@
 
 enum { HA_ENDPOINT_SIZE = 192, HA_ENTITY_LIMIT = 64, HA_ENTITY_ID_SIZE = 96 };
 enum { HA_COVER_OPEN = 1, HA_COVER_CLOSE = 2, HA_COVER_POSITION = 4, HA_COVER_STOP = 8 };
+enum { HA_TEMP_UNKNOWN = INT16_MIN, HA_CLIMATE_MODE_COUNT = 7 };
 typedef struct {
     char id[HA_ENTITY_ID_SIZE];
     char name[82];
@@ -20,6 +21,8 @@ typedef struct {
     int32_t rgb;
     uint8_t cover_features;
     int8_t cover_position;
+    uint8_t climate_modes, climate_unit;
+    int16_t climate_current, climate_target, climate_min, climate_max, climate_step;
 } ha_entity;
 
 int ha_endpoint_valid(const char *endpoint);
@@ -33,6 +36,10 @@ int ha_is_scene(const ha_entity *entity);
 int ha_scene_logged(const ha_entity *entity);
 int ha_is_cover(const ha_entity *entity);
 int ha_cover_moving(const ha_entity *entity);
+int ha_is_climate(const ha_entity *entity);
+const char *ha_climate_mode(unsigned index);
+int ha_climate_temperature_available(const ha_entity *entity);
+int ha_update_climate_readings(ha_entity *entity, const uint8_t *json, size_t size);
 unsigned ha_fan_speeds(const ha_entity *entity, unsigned levels[4]);
 const char *ha_service(const ha_entity *entity);
 uint32_t ha_refresh_delay(unsigned failures);
