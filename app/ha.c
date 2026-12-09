@@ -224,14 +224,53 @@ static unsigned climate_mode_mask(span values) {
     return mask;
 }
 
+static int climate_fan_mode(span field, char mode[HA_CLIMATE_FAN_SIZE]) {
+    size_t bytes = (size_t)(field.end - field.at);
+    if (bytes <= 2 || bytes >= HA_CLIMATE_FAN_SIZE || *field.at != '"') return 0;
+    // Keep the complete JSON string for the request, including any escapes.
+    for (size_t i = 0; i < bytes; ++i) mode[i] = (char)field.at[i];
+    mode[bytes] = 0;
+    return 1;
+}
+
+static void climate_fan_options(ha_entity *entity, span values) {
+    skip(&values);
+    if (values.at == values.end || *values.at++ != '[') return;
+    skip(&values);
+    while (entity->climate_fan_count < HA_CLIMATE_FAN_LIMIT && values.at < values.end && *values.at == '"') {
+        const uint8_t *start = values.at;
+        if (!string(&values)) break;
+        char *mode = entity->climate_fan_modes[entity->climate_fan_count];
+        if (climate_fan_mode((span){start, values.at}, mode)) ++entity->climate_fan_count;
+        skip(&values);
+        if (values.at == values.end || *values.at++ != ',') break;
+        skip(&values);
+    }
+}
+
+void ha_climate_fan_name(const char *mode, char name[HA_CLIMATE_FAN_SIZE]) {
+    const char *end = mode;
+    while (*end) ++end;
+    name[0] = 0;
+    text((span){(const uint8_t *)mode, (const uint8_t *)end}, name, HA_CLIMATE_FAN_SIZE, 0);
+}
+
 int ha_update_climate_readings(ha_entity *entity, const uint8_t *json, size_t size) {
     span attributes = {json, json + size};
     span current = member(attributes, "current_temperature");
     span target = member(attributes, "temperature");
+    span fan = member(attributes, "fan_mode");
     int16_t old_current = entity->climate_current, old_target = entity->climate_target;
     if (current.at != current.end) entity->climate_current = read_temperature(current);
     if (target.at != target.end) entity->climate_target = read_temperature(target);
-    return old_current != entity->climate_current || old_target != entity->climate_target;
+    int fan_changed = 0;
+    if (fan.at != fan.end && !equals(fan, entity->climate_fan)) {
+        int had_fan = entity->climate_fan[0] != 0;
+        int has_fan = climate_fan_mode(fan, entity->climate_fan);
+        if (!has_fan) entity->climate_fan[0] = 0;
+        fan_changed = had_fan || has_fan;
+    }
+    return fan_changed || old_current != entity->climate_current || old_target != entity->climate_target;
 }
 
 static unsigned fan_speed_count(span step) {
@@ -346,6 +385,8 @@ static int entity_from(span object, ha_entity *entity) {
         entity->cover_position = read_unsigned(member(attributes, "current_position"), 100);
     }
     entity->climate_modes = entity->climate_unit = 0;
+    entity->climate_fan_count = 0;
+    entity->climate_fan[0] = 0;
     entity->climate_current = entity->climate_target = entity->climate_min = entity->climate_max = HA_TEMP_UNKNOWN;
     entity->climate_step = 0;
     if (ha_is_climate(entity)) {
@@ -354,6 +395,7 @@ static int entity_from(span object, ha_entity *entity) {
         entity->climate_unit = equals(unit, "\"°C\"") ? 'C' : equals(unit, "\"°F\"") ? 'F' : 0;
         ha_update_climate_readings(entity, attributes.at, (size_t)(attributes.end - attributes.at));
         int features = read_unsigned(member(attributes, "supported_features"), 65535);
+        if (features >= 0 && (features & 8)) climate_fan_options(entity, member(attributes, "fan_modes"));
         if (features >= 0 && (features & 1)) {
             entity->climate_min = read_temperature(member(attributes, "min_temp"));
             entity->climate_max = read_temperature(member(attributes, "max_temp"));
@@ -432,7 +474,7 @@ int ha_climate_temperature_available(const ha_entity *entity) {
     return entity->climate_min != HA_TEMP_UNKNOWN && entity->climate_max > entity->climate_min &&
         entity->climate_step > 0 && entity->climate_target >= entity->climate_min &&
         entity->climate_target <= entity->climate_max &&
-        (equals(state, "heat") || equals(state, "cool") || equals(state, "auto"));
+        (equals(state, "heat") || equals(state, "cool"));
 }
 
 int ha_cover_moving(const ha_entity *entity) {
@@ -473,7 +515,8 @@ const char *ha_service(const ha_entity *entity) {
             "cover" : 0;
     if (ha_is_climate(entity))
         return !equals(state, "unavailable") && !equals(state, "unknown") &&
-            (entity->climate_modes || ha_climate_temperature_available(entity)) ? "climate" : 0;
+            (entity->climate_modes || ha_climate_temperature_available(entity) ||
+             (entity->climate_fan_count && !equals(state, "off"))) ? "climate" : 0;
     if (!equals(state, "on") && !equals(state, "off")) return 0;
     if (prefix(entity->id, "light.")) return "light";
     if (prefix(entity->id, "switch.")) return "switch";

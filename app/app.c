@@ -16,11 +16,13 @@ enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
               KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314,
               LIGHT_SETTING = 315, COVER_OPEN = 320, COVER_CLOSE, COVER_STOP, COVER_STOP_WHILE_MOVING,
-              CLIMATE_DOWN, CLIMATE_UP, CLIMATE_MODE_BASE = 330 };
+              CLIMATE_DOWN, CLIMATE_UP, CLIMATE_FAN_OPEN, CLIMATE_FAN_BACK,
+              CLIMATE_FAN_PREV, CLIMATE_FAN_NEXT, CLIMATE_MODE_BASE = 340, CLIMATE_FAN_BASE = 350 };
 enum { VISIBLE_ROWS = 6 };
+enum { CLIMATE_FAN_PAGE_SIZE = 4 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
 enum light_setting { LIGHT_LEVEL, LIGHT_KELVIN, LIGHT_COLOR };
-enum climate_change { CLIMATE_NONE, CLIMATE_TEMPERATURE, CLIMATE_MODE };
+enum climate_change { CLIMATE_NONE, CLIMATE_TEMPERATURE, CLIMATE_MODE, CLIMATE_FAN };
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
 static const char search_keys[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
@@ -30,7 +32,7 @@ static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
 static char query[64];
 static char control_target[HA_ENTITY_ID_SIZE];
 static char scene_before[sizeof(((ha_entity *)0)->state)];
-static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + 48];
+static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + HA_CLIMATE_FAN_SIZE + 48];
 static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
 static char favorite_record[HA_ENDPOINT_SIZE + HA_ENTITY_LIMIT * HA_ENTITY_ID_SIZE + 8];
 static uint8_t response[65536];
@@ -53,6 +55,9 @@ static uint64_t cover_read_at, cover_deadline;
 static enum climate_change climate_change;
 static unsigned climate_mode;
 static int climate_value;
+static int climate_fan_open;
+static unsigned climate_fan_first;
+static char climate_fan_choice[HA_CLIMATE_FAN_SIZE];
 static enum light_setting light_setting;
 static int requested_fan, requested_oscillation;
 static const unsigned brightness_presets[] = {25, 50, 75, 100};
@@ -387,20 +392,42 @@ static void render_climate_confirmation(const ha_entity *entity) {
     else copy(change, "请选择目标温度或工作模式");
     panel(100, 104, 600, 330, surface);
     card_label(124, 120, 552, 40, 25, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
+    if (climate_fan_open) {
+        char name[HA_CLIMATE_FAN_SIZE];
+        ha_climate_fan_name(entity->climate_fan, name);
+        copy(copy(data, "当前风速 "), name[0] ? name : "未上报");
+        label(124, 194, 264, 40, 19, "返回温度和工作模式", CLIMATE_FAN_BACK);
+        if (climate_fan_first) label(412, 194, 125, 40, 19, "上一页", CLIMATE_FAN_PREV);
+        if (climate_fan_first + CLIMATE_FAN_PAGE_SIZE < entity->climate_fan_count)
+            label(551, 194, 125, 40, 19, "下一页", CLIMATE_FAN_NEXT);
+        for (unsigned row = 0; row < CLIMATE_FAN_PAGE_SIZE && climate_fan_first + row < entity->climate_fan_count; ++row) {
+            unsigned i = climate_fan_first + row;
+            ha_climate_fan_name(entity->climate_fan_modes[i], name);
+            label(124 + (int)(row % 2) * 288, 242 + (int)(row / 2) * 48, 264, 43, 19, name, CLIMATE_FAN_BASE + i);
+            if (climate_change == CLIMATE_FAN && same(climate_fan_choice, entity->climate_fan_modes[i]))
+                nodes[node_count - 1].background = 0x1d3549;
+        }
+        ha_climate_fan_name(climate_fan_choice, name);
+        if (climate_change == CLIMATE_FAN) copy(copy(change, "将设置风速 "), name);
+        else copy(change, "请选择风速");
+    } else {
+        int target = climate_change == CLIMATE_TEMPERATURE ? climate_value : entity->climate_target;
+        if (ha_climate_temperature_available(entity)) {
+            if (target - entity->climate_step >= entity->climate_min) label(124, 194, 123, 44, 20, "降低温度", CLIMATE_DOWN);
+            if (target + entity->climate_step <= entity->climate_max) label(255, 194, 123, 44, 20, "提高温度", CLIMATE_UP);
+        }
+        if (entity->climate_fan_count && !same(entity->state, "off"))
+            label(412, 194, 264, 44, 20, "风速设置", CLIMATE_FAN_OPEN);
+        unsigned visible = 0;
+        for (unsigned i = 0; i < HA_CLIMATE_MODE_COUNT; ++i) {
+            if (!(entity->climate_modes & (1u << i))) continue;
+            label(124 + (int)(visible % 4) * 140, 242 + (int)(visible / 4) * 48, 126, 43, 19,
+                  climate_labels[i], CLIMATE_MODE_BASE + i);
+            if (climate_change == CLIMATE_MODE && climate_mode == i) nodes[node_count - 1].background = 0x1d3549;
+            ++visible;
+        }
+    }
     card_label(124, 161, 552, 32, 19, data, 0, surface, 0x94a3b8);
-    int target = climate_change == CLIMATE_TEMPERATURE ? climate_value : entity->climate_target;
-    if (ha_climate_temperature_available(entity)) {
-        if (target - entity->climate_step >= entity->climate_min) label(124, 194, 123, 44, 20, "降低温度", CLIMATE_DOWN);
-        if (target + entity->climate_step <= entity->climate_max) label(255, 194, 123, 44, 20, "提高温度", CLIMATE_UP);
-    }
-    unsigned visible = 0;
-    for (unsigned i = 0; i < HA_CLIMATE_MODE_COUNT; ++i) {
-        if (!(entity->climate_modes & (1u << i))) continue;
-        label(124 + (int)(visible % 4) * 140, 242 + (int)(visible / 4) * 48, 126, 43, 19,
-              climate_labels[i], CLIMATE_MODE_BASE + i);
-        if (climate_change == CLIMATE_MODE && climate_mode == i) nodes[node_count - 1].background = 0x1d3549;
-        ++visible;
-    }
     card_label(124, 338, 552, 24, 18, change, 0, surface, 0x94a3b8);
     label(124, 367, 264, 48, 21, "取消", CANCEL_CONTROL);
     label(412, 367, 264, 48, 21, "确认", climate_change ? CONFIRM_CONTROL : 0);
@@ -607,14 +634,21 @@ static int cover_target_reached(const ha_entity *entity) {
 static int permits_climate_change(const ha_entity *entity) {
     if (climate_change == CLIMATE_MODE)
         return climate_mode < HA_CLIMATE_MODE_COUNT && (entity->climate_modes & (1u << climate_mode));
+    if (climate_change == CLIMATE_FAN) {
+        if (same(entity->state, "off")) return 0;
+        for (unsigned i = 0; i < entity->climate_fan_count; ++i)
+            if (same(climate_fan_choice, entity->climate_fan_modes[i])) return 1;
+        return 0;
+    }
     return climate_change == CLIMATE_TEMPERATURE && ha_climate_temperature_available(entity) &&
         climate_value >= entity->climate_min && climate_value <= entity->climate_max &&
         (climate_value - entity->climate_target) % entity->climate_step == 0;
 }
 
 static int matches_climate_change(const ha_entity *entity) {
-    return climate_change == CLIMATE_MODE ? same(entity->state, ha_climate_mode(climate_mode)) :
-        entity->climate_target == climate_value;
+    if (climate_change == CLIMATE_MODE) return same(entity->state, ha_climate_mode(climate_mode));
+    if (climate_change == CLIMATE_FAN) return same(entity->climate_fan, climate_fan_choice);
+    return entity->climate_target == climate_value;
 }
 
 static void choose_entity(unsigned index) {
@@ -631,6 +665,9 @@ static void choose_entity(unsigned index) {
     climate_change = CLIMATE_NONE;
     climate_mode = 0;
     climate_value = HA_TEMP_UNKNOWN;
+    climate_fan_open = 0;
+    climate_fan_first = 0;
+    climate_fan_choice[0] = 0;
     light_setting = LIGHT_LEVEL;
     wipe(scene_before, sizeof(scene_before));
     search_editor = 0;
@@ -676,7 +713,8 @@ static void submit(const dawan_app_host *host) {
         if (op == READ_CONTROL_START || op == VERIFY_STATE) copy(copy(route, "/api/states/"), entities[selected].id);
         if (op == SET_STATE) {
             const char *domain = ha_service(&entities[selected]);
-            if (!domain || !control_allowed(&entities[selected])) {
+            if (!domain || !control_allowed(&entities[selected]) ||
+                (climate_change && !permits_climate_change(&entities[selected]))) {
                 next = IDLE;
                 selected = -1;
                 feedback = CONTROL_UNKNOWN;
@@ -685,6 +723,7 @@ static void submit(const dawan_app_host *host) {
             }
             const char *service = climate_change == CLIMATE_MODE ? "/set_hvac_mode" :
                 climate_change == CLIMATE_TEMPERATURE ? "/set_temperature" :
+                climate_change == CLIMATE_FAN ? "/set_fan_mode" :
                 cover_command == HA_COVER_OPEN ? "/open_cover" :
                 cover_command == HA_COVER_CLOSE ? "/close_cover" :
                 cover_command == HA_COVER_STOP ? "/stop_cover" :
@@ -698,6 +737,8 @@ static void submit(const dawan_app_host *host) {
                 out = copy(copy(copy(out, ",\"hvac_mode\":\""), ha_climate_mode(climate_mode)), "\"");
             else if (climate_change == CLIMATE_TEMPERATURE)
                 out = temperature_text(copy(out, ",\"temperature\":"), climate_value);
+            else if (climate_change == CLIMATE_FAN)
+                out = copy(copy(out, ",\"fan_mode\":"), climate_fan_choice);
             else if (cover_command == HA_COVER_POSITION) out = digits(copy(out, ",\"position\":"), cover_position);
             else if (requested_oscillation >= 0)
                 out = copy(copy(out, ",\"oscillating\":"), requested_oscillation ? "true" : "false");
@@ -834,7 +875,7 @@ static void poll(const dawan_app_host *host) {
                 if (!permits_climate_change(&entity)) {
                     selected = -1;
                     feedback = CONTROL_UNKNOWN;
-                    status("空调当前能力或温度范围已变化，未发送请求。");
+                    status("空调当前可用参数已变化，未发送请求。");
                 } else if (matches_climate_change(&entity)) {
                     selected = -1;
                     feedback = CONTROL_VERIFIED;
@@ -895,6 +936,7 @@ static void poll(const dawan_app_host *host) {
             refresh_at = now + ha_refresh_delay(0);
             int verified = same(entity.state, requested_on || requested_level || requested_kelvin || requested_color ? "on" : "off");
             int missing_level = climate_change == CLIMATE_TEMPERATURE ? entity.climate_target == HA_TEMP_UNKNOWN :
+                climate_change == CLIMATE_FAN ? !entity.climate_fan[0] :
                 requested_oscillation >= 0 ? entity.oscillating < 0 :
                 requested_kelvin ? !entity.kelvin : requested_color ? entity.rgb < 0 :
                 requested_level && (requested_fan ? entity.fan_percentage : entity.brightness) < 0;
@@ -1038,7 +1080,32 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
         else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
-        else if ((action == CLIMATE_DOWN || action == CLIMATE_UP) && selected >= 0 &&
+        else if (action >= CLIMATE_FAN_OPEN && action <= CLIMATE_FAN_NEXT && selected >= 0 &&
+                 ha_is_climate(&entities[selected]) && active == IDLE && next == IDLE) {
+            const ha_entity *entity = &entities[selected];
+            if (action == CLIMATE_FAN_OPEN && entity->climate_fan_count && !same(entity->state, "off")) {
+                climate_fan_open = 1;
+                climate_fan_first = 0;
+                climate_change = CLIMATE_NONE;
+            } else if (action == CLIMATE_FAN_BACK) {
+                climate_fan_open = 0;
+                climate_change = CLIMATE_NONE;
+            } else if (climate_fan_open && action == CLIMATE_FAN_PREV && climate_fan_first) {
+                climate_fan_first -= CLIMATE_FAN_PAGE_SIZE;
+            } else if (climate_fan_open && action == CLIMATE_FAN_NEXT &&
+                       climate_fan_first + CLIMATE_FAN_PAGE_SIZE < entity->climate_fan_count) {
+                climate_fan_first += CLIMATE_FAN_PAGE_SIZE;
+            }
+        } else if (action >= CLIMATE_FAN_BASE && action < CLIMATE_FAN_BASE + HA_CLIMATE_FAN_LIMIT &&
+                   selected >= 0 && climate_fan_open && active == IDLE && next == IDLE) {
+            const ha_entity *entity = &entities[selected];
+            unsigned i = action - CLIMATE_FAN_BASE;
+            if (i >= climate_fan_first && i < climate_fan_first + CLIMATE_FAN_PAGE_SIZE &&
+                i < entity->climate_fan_count && !same(entity->state, "off")) {
+                climate_change = CLIMATE_FAN;
+                copy(climate_fan_choice, entity->climate_fan_modes[i]);
+            }
+        } else if ((action == CLIMATE_DOWN || action == CLIMATE_UP) && selected >= 0 && !climate_fan_open &&
                  ha_climate_temperature_available(&entities[selected])) {
             const ha_entity *entity = &entities[selected];
             int target = climate_change == CLIMATE_TEMPERATURE ? climate_value : entity->climate_target;
@@ -1048,7 +1115,7 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 climate_value = next_value;
             }
         } else if (action >= CLIMATE_MODE_BASE && action < CLIMATE_MODE_BASE + HA_CLIMATE_MODE_COUNT &&
-                   selected >= 0 && ha_is_climate(&entities[selected])) {
+                   selected >= 0 && !climate_fan_open && ha_is_climate(&entities[selected])) {
             unsigned mode = action - CLIMATE_MODE_BASE;
             if (entities[selected].climate_modes & (1u << mode)) {
                 climate_change = CLIMATE_MODE;
