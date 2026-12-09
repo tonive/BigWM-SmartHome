@@ -13,15 +13,18 @@ enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, 
                  VERIFY_FAVORITES, READ_LIST, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
-              SEARCH, SEARCH_DONE, NEXT_CATEGORY,
+              SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
               KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230 };
 enum { VISIBLE_ROWS = 6 };
+enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
-static const char *const categories[] = {"All types", "Lights", "Switches", "Fans", "Sensors", "Binary sensors", "Test helpers"};
+static const char search_keys[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
+static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关"};
 static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean."};
 static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
 static char query[64];
+static char control_target[HA_ENTITY_ID_SIZE];
 static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + 20];
 static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
 static char favorite_record[HA_ENDPOINT_SIZE + HA_ENTITY_LIMIT * HA_ENTITY_ID_SIZE + 8];
@@ -30,6 +33,7 @@ static ha_entity entities[HA_ENTITY_LIMIT], staging[HA_ENTITY_LIMIT];
 static dawan_ui_node nodes[PAIR_TILE_COUNT + 8];
 static enum page page;
 static enum operation active, next;
+static enum control_feedback feedback;
 static uint32_t revision;
 static uint64_t job_id, refresh_at, live_retry_at, catalog_at, control_note_until, now;
 static unsigned count, first, favorite_count, failures, node_count;
@@ -191,40 +195,102 @@ static unsigned rendered_count(void) {
     return total;
 }
 
+static void choose_entity(unsigned index);
+static int state_current(void);
+
+static const char *entity_state_label(const ha_entity *entity) {
+    if (same(entity->state, "on")) return "已开启";
+    if (same(entity->state, "off")) return "已关闭";
+    if (same(entity->state, "unavailable") || same(entity->state, "unknown")) return "不可用";
+    return entity->state;
+}
+
 static void keyboard(void) {
     for (unsigned i = 0; keys[i]; ++i) {
         char key[] = {keys[i], 0};
         label(20 + (int)(i % 13) * 59, 167 + (int)(i / 13) * 43, 53, 39, 19, key, KEY_BASE + i);
     }
-    label(20, 429, 160, 37, 19, "Backspace", BACKSPACE);
-    label(190, 429, 115, 37, 19, "Clear", CLEAR);
+    label(20, 429, 160, 37, 19, "退格", BACKSPACE);
+    label(190, 429, 115, 37, 19, "清空", CLEAR);
+}
+
+static void render_search(void) {
+    label(16, 88, 416, 42, 22, query[0] ? query : "按名称或实体 ID 搜索", 0);
+    label(448, 88, 158, 42, 18, categories[category], NEXT_CATEGORY);
+    label(616, 88, 168, 42, 18, "清空关键词", CLEAR);
+    unsigned shown = 0;
+    for (unsigned i = 0; i < count && shown < 4; ++i) {
+        const ha_entity *entity = &entities[i];
+        if (!matches_filters(entity)) continue;
+        int y = 140 + (int)shown++ * 65;
+        panel(16, y, 416, 58, 0x18212b);
+        card_label(27, y + 9, 267, 38, 20, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
+        unsigned control = active == IDLE && next == IDLE && state_current() && ha_service(entity) ? ENTITY_BASE + i : 0;
+        card_label(302, y + 7, 118, 44, 18, entity_state_label(entity), control, 0x18212b, 0x94a3b8);
+    }
+    if (!shown) label(26, 165, 395, 42, 20, "未找到设备", 0);
+    for (unsigned i = 0; search_keys[i]; ++i) {
+        unsigned key_index = 0;
+        while (keys[key_index] != search_keys[i]) ++key_index;
+        const char key[] = {search_keys[i], 0};
+        label(448 + (int)(i % 7) * 48, 140 + (int)(i / 7) * 48, 44, 44, 19, key, KEY_BASE + key_index);
+    }
+    label(448, 429, 112, 38, 18, "退格", BACKSPACE);
+    label(16, 414, 416, 50, 20, "查看筛选后的设备", SEARCH_DONE);
+}
+
+static void render_control_result(void) {
+    const uint32_t surface = 0x18212b;
+    const char *message = feedback == CONTROL_PENDING ? "正在执行并等待回读" :
+        feedback == CONTROL_VERIFIED ? (requested_on ? "已开启，回读一致" : "已关闭，回读一致") :
+        feedback == CONTROL_DIFFERS ? "实际状态与请求不一致" : "控制结果未确认";
+    uint32_t color = feedback == CONTROL_PENDING ? 0xf59e0b :
+        feedback == CONTROL_VERIFIED ? 0x22c55e : 0xef4444;
+    panel(100, 104, 600, 330, surface);
+    panel(124, 133, 8, 36, color);
+    card_label(144, 126, 532, 50, 30, message, 0, surface, 0xf1f5f9);
+    card_label(124, 192, 552, 44, 22, control_target, 0, surface, 0xf1f5f9);
+    if (feedback == CONTROL_UNKNOWN)
+        card_label(124, 246, 552, 38, 18, "请先查看当前状态。应用不会自动重发指令。", 0, surface, 0x94a3b8);
+    if (feedback != CONTROL_PENDING) label(260, 344, 280, 68, 22, "返回设备列表", DISMISS_RESULT);
 }
 
 static void render_dashboard(void) {
+    if (feedback != CONTROL_NONE) {
+        render_control_result();
+        return;
+    }
     if (search_editor) {
-        label(20, 100, 760, 38, 22, query[0] ? query : "Search by name or entity ID", 0);
-        keyboard();
-        label(550, 429, 228, 37, 19, "Show results", SEARCH_DONE);
+        render_search();
         return;
     }
     if (selected >= 0 && (unsigned)selected < count) {
         const ha_entity *entity = &entities[selected];
         panel(100, 104, 600, 330, 0x18212b);
         card_label(124, 128, 552, 44, 30, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
-        card_label(124, 190, 552, 38, 22, requested_on ? "Turn this entity on?" : "Turn this entity off?", 0, 0x18212b, 0xf1f5f9);
-        card_label(124, 233, 552, 38, 18, entity->state, 0, 0x18212b, 0x94a3b8);
-        label(124, 344, 264, 68, 22, "Cancel", CANCEL_CONTROL);
-        label(412, 344, 264, 68, 22, requested_on ? "Confirm on" : "Confirm off", CONFIRM_CONTROL);
+        card_label(124, 190, 552, 38, 22, requested_on ? "即将开启此设备" : "即将关闭此设备", 0, 0x18212b, 0xf1f5f9);
+        char current[72];
+        copy(copy(current, "当前状态  "), entity_state_label(entity));
+        card_label(124, 233, 552, 38, 18, current, 0, 0x18212b, 0x94a3b8);
+        label(124, 344, 264, 68, 22, "取消", CANCEL_CONTROL);
+        label(412, 344, 264, 68, 22, requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL);
         nodes[node_count - 1].background = 0x38bdf8;
         nodes[node_count - 1].foreground = 0x0f141a;
         return;
     }
-    label(16, 88, 155, 44, 18, "Settings", SETTINGS);
-    label(183, 88, 151, 44, 18, "Refresh", REFRESH);
-    label(346, 88, 206, 44, 18, favorites_only ? "All entities" : "Favorites", SHOW_FAVORITES);
-    label(564, 88, 220, 44, 18, query[0] ? "Edit search" : "Search", SEARCH);
+    label(16, 88, 155, 44, 18, "设置", SETTINGS);
+    label(183, 88, 151, 44, 18, online ? "刷新" : "立即重连", REFRESH);
+    label(346, 88, 206, 44, 18, favorites_only ? "全部设备" : "我的收藏", SHOW_FAVORITES);
+    label(564, 88, 220, 44, 18, query[0] ? "编辑搜索" : "搜索设备", SEARCH);
     unsigned visible = 0, skip = first, total = rendered_count();
-    if (!total) label(20, 160, 740, 45, 22, count ? "No matching entities." : "No supported entities loaded.", 0);
+    if (!total) {
+        if (active == READ_LIST || next == READ_LIST) {
+            label(20, 160, 740, 45, 22, "正在同步设备状态…", 0);
+        } else if (count) {
+            label(20, 160, 740, 45, 22, "没有符合条件的设备", 0);
+            label(20, 223, 224, 48, 20, "清除筛选条件", CLEAR_FILTERS);
+        } else label(20, 160, 740, 45, 22, online ? "暂无支持的设备" : "连接未就绪，请检查设置", 0);
+    }
     for (unsigned i = 0; i < count && visible < VISIBLE_ROWS; ++i) {
         ha_entity *entity = &entities[i];
         int favorite = favorite_index(entity->id);
@@ -233,17 +299,19 @@ static void render_dashboard(void) {
         int x = 16 + (int)(visible % 3) * 260;
         int y = 148 + (int)(visible++ / 3) * 134;
         int on = same(entity->state, "on");
-        uint32_t surface = on ? 0x1d3549 : 0x18212b;
+        int unavailable = same(entity->state, "unavailable") || same(entity->state, "unknown");
+        uint32_t surface = online && on ? 0x1d3549 : 0x18212b;
         panel(x, y, 248, 122, surface);
         card_label(x + 12, y + 10, 224, 34, 22, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
-        unsigned control = online && active == IDLE && next == IDLE && ha_service(entity) ? ENTITY_BASE + i : 0;
-        card_label(x + 12, y + 65, 135, 46, 18, entity->state, control, surface, on ? 0x22c55e : 0xf1f5f9);
-        label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "Unstar" : "Star",
+        unsigned control = active == IDLE && next == IDLE && state_current() && ha_service(entity) ? ENTITY_BASE + i : 0;
+        card_label(x + 12, y + 65, 135, 46, 18, entity_state_label(entity), control, surface,
+                   !online || unavailable ? 0x94a3b8 : on ? 0x22c55e : 0xf1f5f9);
+        label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "已收藏" : "收藏",
               favorites_ready && active == IDLE && next == IDLE ? FAVORITE_BASE + i : 0);
     }
-    if (first) label(16, 414, 160, 50, 18, "Previous", PREVIOUS);
-    if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "Next", NEXT);
-    if (limited) label(360, 414, 218, 50, 18, "List capped at 64.", 0);
+    if (first) label(16, 414, 160, 50, 18, "上一页", PREVIOUS);
+    if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "下一页", NEXT);
+    if (limited) label(360, 414, 218, 50, 18, "最多显示 64 个设备", 0);
     label(590, 414, 194, 50, 18, categories[category], NEXT_CATEGORY);
 }
 
@@ -279,6 +347,7 @@ static void render(const dawan_app_host *host) {
 static void offline(const char *message) {
     online = 0;
     selected = -1;
+    if (feedback == CONTROL_PENDING) feedback = CONTROL_UNKNOWN;
     control_note_until = 0;
     if (failures < 4) ++failures;
     refresh_at = now + ha_refresh_delay(failures);
@@ -291,6 +360,13 @@ static void report(const dawan_host *base, unsigned code, const char *text) {
 
 static int state_current(void) {
     return online && (live_ready() || now < refresh_at);
+}
+
+static void choose_entity(unsigned index) {
+    if (index >= count || active != IDLE || next != IDLE || !state_current() || !ha_service(&entities[index])) return;
+    selected = (int)index;
+    requested_on = same(entities[index].state, "off");
+    search_editor = 0;
 }
 
 static void enter_settings(void) {
@@ -332,7 +408,13 @@ static void submit(const dawan_app_host *host) {
         if (op == VERIFY_STATE) copy(copy(route, "/api/states/"), entities[selected].id);
         if (op == SET_STATE) {
             const char *domain = ha_service(&entities[selected]);
-            if (!domain) { next = IDLE; selected = -1; status("Entity cannot be controlled."); return; }
+            if (!domain) {
+                next = IDLE;
+                selected = -1;
+                feedback = CONTROL_UNKNOWN;
+                status("此设备当前无法控制。");
+                return;
+            }
             copy(copy(copy(route, "/api/services/"), domain), requested_on ? "/turn_on" : "/turn_off");
             copy(copy(copy(body, "{\"entity_id\":\""), entities[selected].id), "\"}");
             job.method = "POST";
@@ -425,7 +507,8 @@ static void poll(const dawan_app_host *host) {
         online = 0;
         edit_token = 1;
         selected = -1;
-        status("Access rejected. Enter a valid Home Assistant token.");
+        feedback = CONTROL_NONE;
+        status("认证失败，请重新配置 Home Assistant 令牌。");
     } else if (op == READ_LIST) {
         unsigned parsed;
         int partial;
@@ -460,8 +543,9 @@ static void poll(const dawan_app_host *host) {
             selected = -1;
             refresh_at = now + ha_refresh_delay(0);
             int verified = same(entity.state, requested_on ? "on" : "off");
+            feedback = verified ? CONTROL_VERIFIED : CONTROL_DIFFERS;
             control_note_until = now + 20000;
-            status(verified ? "State verified." : "Home Assistant reported a different state.");
+            status(verified ? "控制状态已核对。" : "Home Assistant 回读状态与请求不一致。");
             report(&host->ui.base, verified ? 7901 : 7902, verified ? "Control state verified" : "Control state differed");
         } else {
             offline("Control unconfirmed. Waiting to read current state.");
@@ -481,6 +565,7 @@ static void connect_to_ha(void) {
     control_note_until = 0;
     category = 0;
     search_editor = 0;
+    feedback = CONTROL_NONE;
     favorites_ready = favorites_only = 0;
     wipe(favorite_ids, sizeof(favorite_ids));
     query[0] = 0;
@@ -522,10 +607,22 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         dirty = 1;
     } else if (page == DASHBOARD) {
         if (active == SET_STATE || active == VERIFY_STATE || next == SET_STATE || next == VERIFY_STATE) return;
+        if (feedback != CONTROL_NONE) {
+            if (action == DISMISS_RESULT && feedback != CONTROL_PENDING) {
+                feedback = CONTROL_NONE;
+                dirty = 1;
+            }
+            return;
+        }
         if (search_editor) {
             if (action == SEARCH_DONE) {
                 search_editor = 0;
                 first = 0;
+            } else if (action == NEXT_CATEGORY) {
+                category = (category + 1) % (sizeof(categories) / sizeof(categories[0]));
+                first = 0;
+            } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count) {
+                choose_entity(action - ENTITY_BASE);
             } else edit_field(query, sizeof(query), action);
             dirty = 1;
             return;
@@ -550,6 +647,11 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             category = (category + 1) % (sizeof(categories) / sizeof(categories[0]));
             selected = -1;
             first = 0;
+        } else if (action == CLEAR_FILTERS) {
+            favorites_only = 0;
+            category = first = 0;
+            selected = -1;
+            wipe(query, sizeof(query));
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
         else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
@@ -558,15 +660,14 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 selected = -1;
                 status("State changed. Select the entity again.");
             } else {
+                const ha_entity *entity = &entities[selected];
+                copy(control_target, entity->name[0] ? entity->name : entity->id);
+                feedback = CONTROL_PENDING;
                 next = SET_STATE;
-                status("Sending control request...");
+                status("正在发送控制请求…");
             }
         } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
-            unsigned i = action - ENTITY_BASE;
-            if (ha_service(&entities[i])) {
-                selected = (int)i;
-                requested_on = same(entities[i].state, "off");
-            }
+            choose_entity(action - ENTITY_BASE);
         } else if (action >= FAVORITE_BASE && action < FAVORITE_BASE + count &&
                    favorites_ready && active == IDLE && next == IDLE) {
             const char *id = entities[action - FAVORITE_BASE].id;
@@ -602,6 +703,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         wipe(body, sizeof(body));
         wipe(request_url, sizeof(request_url));
         wipe(query, sizeof(query));
+        wipe(control_target, sizeof(control_target));
         wipe(favorite_ids, sizeof(favorite_ids));
         wipe(favorite_record, sizeof(favorite_record));
         return host->retire_ui(base->instance);
@@ -613,6 +715,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         settings_pending = 0;
         control_note_until = 0;
         search_editor = 0;
+        feedback = CONTROL_NONE;
         category = 0;
         query[0] = 0;
         wipe(endpoint, sizeof(endpoint));
@@ -651,7 +754,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
             int result = live_tick(stream, endpoint, authorization + 7, entities, count, now, next != IDLE || settings_pending);
             if (result == LIVE_UPDATED) {
                 if (!was_ready && live_ready()) {
-                    if (now >= control_note_until) status("Connected - live updates");
+                    if (now >= control_note_until) status("已连接，实时更新");
                     report(base, 7911, "Live subscription ready");
                 }
                 dirty = 1;
@@ -664,7 +767,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
                 status("Connection did not close. Reopen BigWM Smart Home.");
             } else if (result == LIVE_FALLBACK) {
                 if (next != SAVE_FAVORITES) next = IDLE;
-                offline("Live connection lost. Retrying over HTTPS...");
+                offline("实时连接已断开，正在通过 HTTPS 重连…");
                 live_retry_at = now + 10000;
                 report(base, 7910, "Live connection lost");
             }
@@ -681,7 +784,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
     if (active == IDLE && !live_active()) submit(host);
     if (page == DASHBOARD && live_ready() && control_note_until && now >= control_note_until) {
         control_note_until = 0;
-        status("Connected - live updates");
+        status("已连接，实时更新");
     }
     if (dirty) render(host);
     return DAWAN_OK;
