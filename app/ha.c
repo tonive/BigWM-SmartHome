@@ -164,7 +164,7 @@ static int text(span field, char *out, size_t limit, int strict) {
 static int supported(const char *id) {
     return prefix(id, "light.") || prefix(id, "switch.") || prefix(id, "fan.") ||
            prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.") ||
-           prefix(id, "scene.");
+           prefix(id, "scene.") || prefix(id, "cover.");
 }
 
 static int read_unsigned(span number, unsigned limit) {
@@ -281,6 +281,15 @@ static int entity_from(span object, ha_entity *entity) {
     }
     entity->supports_rgb = (lighting & LIGHT_RGB) != 0;
     entity->rgb = entity->supports_rgb ? read_rgb(member(attributes, "rgb_color")) : -1;
+    entity->cover_features = 0;
+    entity->cover_position = -1;
+    if (ha_is_cover(entity)) {
+        span type = member(attributes, "device_class");
+        if (!equals(type, "\"curtain\"") && !equals(type, "\"blind\"") && !equals(type, "\"shade\"")) return 0;
+        int features = read_unsigned(member(attributes, "supported_features"), 65535);
+        if (features >= 0) entity->cover_features = (uint8_t)features & 15u;
+        entity->cover_position = read_unsigned(member(attributes, "current_position"), 100);
+    }
     entity->fan_speed_count = 0;
     entity->fan_percentage = -1;
     entity->oscillating = -1;
@@ -342,6 +351,15 @@ int ha_read_entities(const uint8_t *json, size_t size, ha_entity list[HA_ENTITY_
 
 int ha_is_scene(const ha_entity *entity) { return prefix(entity->id, "scene."); }
 
+int ha_is_cover(const ha_entity *entity) { return prefix(entity->id, "cover."); }
+
+int ha_cover_moving(const ha_entity *entity) {
+    const char *end = entity->state;
+    while (*end) ++end;
+    const span state = {(const uint8_t *)entity->state, (const uint8_t *)end};
+    return equals(state, "opening") || equals(state, "closing");
+}
+
 int ha_scene_logged(const ha_entity *entity) {
     if (!ha_is_scene(entity)) return 0;
     const char *value = entity->state;
@@ -368,6 +386,9 @@ const char *ha_service(const ha_entity *entity) {
     while (*end) ++end;
     const span state = {(const uint8_t *)entity->state, (const uint8_t *)end};
     if (ha_is_scene(entity)) return ha_scene_logged(entity) || equals(state, "unknown") ? "scene" : 0;
+    if (ha_is_cover(entity))
+        return entity->cover_features && (equals(state, "open") || equals(state, "closed") || ha_cover_moving(entity)) ?
+            "cover" : 0;
     if (!equals(state, "on") && !equals(state, "off")) return 0;
     if (prefix(entity->id, "light.")) return "light";
     if (prefix(entity->id, "switch.")) return "switch";

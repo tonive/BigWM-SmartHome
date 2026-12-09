@@ -15,15 +15,15 @@ enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
               KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314,
-              LIGHT_SETTING = 315 };
+              LIGHT_SETTING = 315, COVER_OPEN = 320, COVER_CLOSE, COVER_STOP, COVER_STOP_WHILE_MOVING };
 enum { VISIBLE_ROWS = 6 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
 enum light_setting { LIGHT_LEVEL, LIGHT_KELVIN, LIGHT_COLOR };
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
 static const char search_keys[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
-static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关", "场景"};
-static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean.", "scene."};
+static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关", "场景", "窗帘"};
+static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean.", "scene.", "cover."};
 static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
 static char query[64];
 static char control_target[HA_ENTITY_ID_SIZE];
@@ -46,6 +46,8 @@ static int requested_scene;
 static unsigned category;
 static unsigned requested_level;
 static unsigned requested_kelvin, requested_color;
+static unsigned cover_command, cover_position;
+static uint64_t cover_read_at, cover_deadline;
 static enum light_setting light_setting;
 static int requested_fan, requested_oscillation;
 static const unsigned brightness_presets[] = {25, 50, 75, 100};
@@ -248,6 +250,10 @@ static const char *entity_state_label(const ha_entity *entity) {
     }
     if (same(entity->state, "on")) return "已开启";
     if (same(entity->state, "off")) return "已关闭";
+    if (same(entity->state, "open")) return "已打开";
+    if (same(entity->state, "closed")) return "已关闭";
+    if (same(entity->state, "opening")) return "正在打开";
+    if (same(entity->state, "closing")) return "正在关闭";
     if (same(entity->state, "unavailable") || same(entity->state, "unknown")) return "不可用";
     return entity->state;
 }
@@ -290,6 +296,7 @@ static void render_control_result(void) {
     const uint32_t surface = 0x18212b;
     const char *message = feedback == CONTROL_PENDING ? "正在执行并等待回读" :
         feedback == CONTROL_VERIFIED ? (requested_scene ? "HA 已更新场景触发记录" :
+            cover_command ? "窗帘状态已核对" :
             requested_oscillation >= 0 ? "摇头状态已核对" :
             requested_kelvin ? "色温已核对" : requested_color ? "颜色已核对" :
             requested_level ? (requested_fan ? "风速已核对" : "亮度已调整，回读一致") :
@@ -304,6 +311,48 @@ static void render_control_result(void) {
     if (feedback == CONTROL_UNKNOWN)
         card_label(124, 246, 552, 38, 18, "请先查看当前状态。应用不会自动重发指令。", 0, surface, 0x94a3b8);
     if (feedback != CONTROL_PENDING) label(260, 344, 280, 68, 22, "返回设备列表", DISMISS_RESULT);
+    else if (cover_command && cover_command != HA_COVER_STOP && selected >= 0 &&
+             next == VERIFY_STATE && active == IDLE && ha_cover_moving(&entities[selected]) &&
+             (entities[selected].cover_features & HA_COVER_STOP))
+        label(260, 344, 280, 68, 22, "改为停止窗帘", COVER_STOP_WHILE_MOVING);
+}
+
+static void render_cover_confirmation(const ha_entity *entity) {
+    const uint32_t surface = 0x18212b;
+    char current[72], selected_action[72];
+    char *end = copy(copy(current, "当前状态  "), entity_state_label(entity));
+    if (entity->cover_position >= 0) copy(digits(copy(end, "  "), (unsigned)entity->cover_position), "%");
+    const char *description = cover_command == HA_COVER_OPEN ? "打开窗帘" :
+        cover_command == HA_COVER_CLOSE ? "关闭窗帘" : cover_command == HA_COVER_STOP ? "停止移动" : "选择窗帘操作";
+    if (cover_command == HA_COVER_POSITION)
+        copy(digits(copy(selected_action, "开合位置设为 "), cover_position), "%");
+    else copy(selected_action, description);
+    panel(100, 104, 600, 330, surface);
+    card_label(124, 122, 552, 44, 27, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
+    card_label(124, 172, 552, 30, 18, current, 0, surface, 0x94a3b8);
+    const unsigned operations[] = {HA_COVER_OPEN, HA_COVER_CLOSE, HA_COVER_STOP};
+    const char *const labels[] = {"打开", "关闭", "停止"};
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned operation = operations[i];
+        if (!(entity->cover_features & operation)) continue;
+        int available = operation != HA_COVER_STOP || ha_cover_moving(entity);
+        label(124 + (int)i * 185, 210, 170, 45, 20, labels[i], available ? COVER_OPEN + i : 0);
+        if (available && cover_command == operation) nodes[node_count - 1].background = 0x1d3549;
+    }
+    if (entity->cover_features & HA_COVER_POSITION) {
+        for (unsigned i = 0; i < 4; ++i) {
+            label(124 + (int)i * 140, 266, 126, 44, 19, brightness_labels[i], LEVEL_BASE + i);
+            if (cover_command == HA_COVER_POSITION && cover_position == brightness_presets[i])
+                nodes[node_count - 1].background = 0x1d3549;
+        }
+    }
+    card_label(124, 315, 552, 26, 18, selected_action, 0, surface, 0x94a3b8);
+    label(124, 353, 264, 59, 22, "取消", CANCEL_CONTROL);
+    label(412, 353, 264, 59, 22, "确认", cover_command ? CONFIRM_CONTROL : 0);
+    if (cover_command) {
+        nodes[node_count - 1].background = 0x38bdf8;
+        nodes[node_count - 1].foreground = 0x0f141a;
+    }
 }
 
 static void render_dashboard(void) {
@@ -317,6 +366,10 @@ static void render_dashboard(void) {
     }
     if (selected >= 0 && (unsigned)selected < count) {
         const ha_entity *entity = &entities[selected];
+        if (ha_is_cover(entity)) {
+            render_cover_confirmation(entity);
+            return;
+        }
         panel(100, 104, 600, 330, 0x18212b);
         card_label(124, 128, 552, 44, 30, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
         char change[64];
@@ -476,6 +529,22 @@ static int permits_fan_parameter(const ha_entity *entity) {
     return 0;
 }
 
+static int cover_target_reached(const ha_entity *entity) {
+    if (!ha_service(entity) || ha_cover_moving(entity)) return 0;
+    switch (cover_command) {
+        case HA_COVER_OPEN:
+            return same(entity->state, "open") && (entity->cover_position < 0 || entity->cover_position == 100);
+        case HA_COVER_CLOSE:
+            return same(entity->state, "closed") && entity->cover_position <= 0;
+        case HA_COVER_POSITION:
+            return entity->cover_position == (int)cover_position;
+        case HA_COVER_STOP:
+            return same(entity->state, "open") || same(entity->state, "closed");
+        default:
+            return 0;
+    }
+}
+
 static void choose_entity(unsigned index) {
     if (index >= count || active != IDLE || next != IDLE || !state_current() || !control_allowed(&entities[index])) return;
     selected = (int)index;
@@ -485,6 +554,8 @@ static void choose_entity(unsigned index) {
     requested_oscillation = -1;
     requested_level = 0;
     requested_color = requested_kelvin = 0;
+    cover_command = cover_position = 0;
+    cover_read_at = cover_deadline = 0;
     light_setting = LIGHT_LEVEL;
     wipe(scene_before, sizeof(scene_before));
     search_editor = 0;
@@ -503,6 +574,7 @@ static void enter_settings(void) {
 static void submit(const dawan_app_host *host) {
     const enum operation op = next;
     if (op == IDLE) return;
+    if (op == VERIFY_STATE && cover_command && now < cover_read_at) return;
     dawan_job job = {
         .size = sizeof(job), .kind = DAWAN_HTTP, .timeout_ms = 6500, .response_limit = sizeof(response),
         .generation = host->ui.base.instance, .id = ++job_id,
@@ -536,12 +608,17 @@ static void submit(const dawan_app_host *host) {
                 status("此设备当前无法控制。");
                 return;
             }
-            const char *service = requested_oscillation >= 0 ? "/oscillate" :
+            const char *service = cover_command == HA_COVER_OPEN ? "/open_cover" :
+                cover_command == HA_COVER_CLOSE ? "/close_cover" :
+                cover_command == HA_COVER_STOP ? "/stop_cover" :
+                cover_command == HA_COVER_POSITION ? "/set_cover_position" :
+                requested_oscillation >= 0 ? "/oscillate" :
                 requested_fan && requested_level ? "/set_percentage" :
                 requested_scene || requested_on || requested_level || requested_kelvin || requested_color ? "/turn_on" : "/turn_off";
             copy(copy(copy(route, "/api/services/"), domain), service);
             char *out = copy(copy(copy(body, "{\"entity_id\":\""), entities[selected].id), "\"");
-            if (requested_oscillation >= 0)
+            if (cover_command == HA_COVER_POSITION) out = digits(copy(out, ",\"position\":"), cover_position);
+            else if (requested_oscillation >= 0)
                 out = copy(copy(out, ",\"oscillating\":"), requested_oscillation ? "true" : "false");
             else if (requested_level)
                 out = digits(copy(out, requested_fan ? ",\"percentage\":" : ",\"brightness_pct\":"), requested_level);
@@ -672,6 +749,16 @@ static void poll(const dawan_app_host *host) {
             if (requested_scene) {
                 copy(scene_before, entity.state);
                 next = SET_STATE;
+            } else if (cover_command) {
+                if (!(entity.cover_features & cover_command)) {
+                    selected = -1;
+                    feedback = CONTROL_UNKNOWN;
+                    status("窗帘能力已变化，未发送控制请求。");
+                } else if (cover_target_reached(&entity)) {
+                    selected = -1;
+                    feedback = CONTROL_VERIFIED;
+                    status("窗帘当前状态已与选择一致。");
+                } else next = SET_STATE;
             } else if (requested_fan ? permits_fan_parameter(&entity) : permits_light_color(&entity)) {
                 int already_set = !requested_fan ? matches_light_color(&entity) :
                     requested_oscillation >= 0 ? entity.oscillating == requested_oscillation :
@@ -688,7 +775,13 @@ static void poll(const dawan_app_host *host) {
             }
         } else offline("未确认当前设备状态，未发送控制请求。");
     } else if (op == SET_STATE) {
-        if (valid && result.status == 200) next = VERIFY_STATE;
+        if (valid && result.status == 200) {
+            if (cover_command) {
+                cover_read_at = now + 1000;
+                cover_deadline = now + 20000;
+            }
+            next = VERIFY_STATE;
+        }
         else {
             /* A failed write response does not prove that the server ignored the command. */
             offline("Control unconfirmed. Waiting to read current state.");
@@ -699,13 +792,22 @@ static void poll(const dawan_app_host *host) {
         if (valid && result.status == 200 && ha_read_entity(response, result.bytes, &entity) &&
             same(entity.id, entities[selected].id)) {
             memcpy(&entities[selected], &entity, sizeof(entity));
+            if (cover_command && ha_service(&entity) && !cover_target_reached(&entity) && now < cover_deadline) {
+                cover_read_at = now + 1000;
+                refresh_at = now + ha_refresh_delay(0);
+                next = VERIFY_STATE;
+                status("等待窗帘到达目标位置…");
+                wipe(response, sizeof(response));
+                return;
+            }
             selected = -1;
             refresh_at = now + ha_refresh_delay(0);
             int verified = same(entity.state, requested_on || requested_level || requested_kelvin || requested_color ? "on" : "off");
             int missing_level = requested_oscillation >= 0 ? entity.oscillating < 0 :
                 requested_kelvin ? !entity.kelvin : requested_color ? entity.rgb < 0 :
                 requested_level && (requested_fan ? entity.fan_percentage : entity.brightness) < 0;
-            if (requested_scene)
+            if (cover_command) verified = cover_target_reached(&entity);
+            else if (requested_scene)
                 verified = ha_scene_logged(&entity) && !same(entity.state, scene_before);
             else if (requested_oscillation >= 0)
                 verified = entity.oscillating == requested_oscillation;
@@ -717,10 +819,11 @@ static void poll(const dawan_app_host *host) {
                 int expected = (int)((requested_level * 255 + 50) / 100);
                 verified = verified && entity.brightness >= expected - 1 && entity.brightness <= expected + 1;
             }
-            feedback = missing_level || (requested_scene && !verified) ? CONTROL_UNKNOWN :
+            feedback = missing_level || ((cover_command || requested_scene) && !verified) ? CONTROL_UNKNOWN :
                 verified ? CONTROL_VERIFIED : CONTROL_DIFFERS;
             control_note_until = now + 20000;
-            status(requested_scene ? (verified ? "已核对 HA 场景触发记录。" : "未读到新的场景触发记录。") :
+            status(cover_command ? (verified ? "窗帘状态已核对。" : "未确认窗帘到达目标状态。") :
+                   requested_scene ? (verified ? "已核对 HA 场景触发记录。" : "未读到新的场景触发记录。") :
                    missing_level ? "Home Assistant 未返回所请求的设备参数。" :
                    verified ? "控制状态已核对。" : "Home Assistant 回读状态与请求不一致。");
             report(&host->ui.base, verified ? 7901 : 7902, verified ? "Control state verified" : "Control state differed");
@@ -783,6 +886,15 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else edit_field(field, capacity, action);
         dirty = 1;
     } else if (page == DASHBOARD) {
+        if (action == COVER_STOP_WHILE_MOVING && feedback == CONTROL_PENDING && selected >= 0 &&
+            cover_command && cover_command != HA_COVER_STOP && next == VERIFY_STATE && active == IDLE &&
+            ha_cover_moving(&entities[selected]) && (entities[selected].cover_features & HA_COVER_STOP)) {
+            next = IDLE;
+            cover_command = HA_COVER_STOP;
+            feedback = CONTROL_NONE;
+            status("请确认是否停止窗帘。");
+            return;
+        }
         if ((active >= READ_CONTROL_START && active <= VERIFY_STATE) ||
             (next >= READ_CONTROL_START && next <= VERIFY_STATE)) return;
         if (feedback != CONTROL_NONE) {
@@ -833,10 +945,18 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
         else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
-        else if (action >= LEVEL_BASE && action < LEVEL_BASE + 4 && selected >= 0) {
+        else if (action >= COVER_OPEN && action <= COVER_STOP && selected >= 0 && ha_is_cover(&entities[selected])) {
+            static const unsigned operations[] = {HA_COVER_OPEN, HA_COVER_CLOSE, HA_COVER_STOP};
+            unsigned operation = operations[action - COVER_OPEN];
+            if ((entities[selected].cover_features & operation) &&
+                (operation != HA_COVER_STOP || ha_cover_moving(&entities[selected]))) cover_command = operation;
+        } else if (action >= LEVEL_BASE && action < LEVEL_BASE + 4 && selected >= 0) {
             const ha_entity *entity = &entities[selected];
             unsigned i = action - LEVEL_BASE, fan_levels[4];
-            if (light_setting == LIGHT_KELVIN && i < kelvin_choices(entity)) {
+            if (ha_is_cover(entity) && (entity->cover_features & HA_COVER_POSITION)) {
+                cover_command = HA_COVER_POSITION;
+                cover_position = brightness_presets[i];
+            } else if (light_setting == LIGHT_KELVIN && i < kelvin_choices(entity)) {
                 unsigned value = kelvin_value(entity, i, kelvin_choices(entity));
                 requested_kelvin = value == requested_kelvin ? 0 : value;
             } else if (light_setting == LIGHT_COLOR && entity->supports_rgb) {
@@ -863,7 +983,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             const ha_entity *entity = &entities[selected];
             int fan_parameter = requested_fan && (requested_level || requested_oscillation >= 0);
             int light_color = requested_kelvin || requested_color;
-            int valid = requested_scene || (fan_parameter ? permits_fan_parameter(entity) :
+            int valid = requested_scene || (ha_is_cover(entity) ? (entity->cover_features & cover_command) != 0 :
+                fan_parameter ? permits_fan_parameter(entity) :
                 light_color ? permits_light_color(entity) :
                 requested_level ? entity->dimmable :
                 !same(entity->state, requested_on ? "on" : "off"));
@@ -874,7 +995,7 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 const ha_entity *entity = &entities[selected];
                 copy(control_target, entity->name[0] ? entity->name : entity->id);
                 feedback = CONTROL_PENDING;
-                next = requested_scene || fan_parameter || light_color ? READ_CONTROL_START : SET_STATE;
+                next = requested_scene || cover_command || fan_parameter || light_color ? READ_CONTROL_START : SET_STATE;
                 status("正在发送控制请求…");
             }
         } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
@@ -931,6 +1052,8 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         category = 0;
         requested_level = 0;
         requested_color = requested_kelvin = 0;
+        cover_command = cover_position = 0;
+        cover_read_at = cover_deadline = 0;
         light_setting = LIGHT_LEVEL;
         requested_scene = requested_fan = 0;
         requested_oscillation = -1;

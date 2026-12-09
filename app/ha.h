@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 enum { HA_ENDPOINT_SIZE = 192, HA_ENTITY_LIMIT = 64, HA_ENTITY_ID_SIZE = 96 };
+enum { HA_COVER_OPEN = 1, HA_COVER_CLOSE = 2, HA_COVER_POSITION = 4, HA_COVER_STOP = 8 };
 typedef struct {
     char id[HA_ENTITY_ID_SIZE];
     char name[82];
@@ -17,6 +18,8 @@ typedef struct {
     uint16_t min_kelvin, max_kelvin, kelvin;
     uint8_t supports_rgb;
     int32_t rgb;
+    uint8_t cover_features;
+    int8_t cover_position;
 } ha_entity;
 
 int ha_endpoint_valid(const char *endpoint);
@@ -28,6 +31,8 @@ int ha_read_entity(const uint8_t *json, size_t size, ha_entity *entity);
 int ha_state_string(const uint8_t *json, size_t size, char *out, size_t capacity);
 int ha_is_scene(const ha_entity *entity);
 int ha_scene_logged(const ha_entity *entity);
+int ha_is_cover(const ha_entity *entity);
+int ha_cover_moving(const ha_entity *entity);
 unsigned ha_fan_speeds(const ha_entity *entity, unsigned levels[4]);
 const char *ha_service(const ha_entity *entity);
 uint32_t ha_refresh_delay(unsigned failures);
