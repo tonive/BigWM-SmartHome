@@ -9,6 +9,8 @@ typedef struct {
     char id[HA_ENTITY_ID_SIZE];
     char name[82];
     char state[35];
+    uint8_t dimmable;
+    int16_t brightness;
 } ha_entity;
 
 int ha_endpoint_valid(const char *endpoint);

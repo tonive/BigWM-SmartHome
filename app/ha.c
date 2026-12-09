@@ -166,6 +166,37 @@ static int supported(const char *id) {
            prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.");
 }
 
+static int read_brightness(span number) {
+    unsigned value = 0;
+    if (number.at == number.end) return -1;
+    while (number.at < number.end) {
+        uint8_t c = *number.at++;
+        if (!digit((char)c)) return -1;
+        value = 10 * value + (unsigned)(c - '0');
+        if (value > 255) return -1;
+    }
+    return (int)value;
+}
+
+static int can_dim(span modes) {
+    static const char *const supported_modes[] = {
+        "\"brightness\"", "\"color_temp\"", "\"hs\"", "\"rgb\"", "\"rgbw\"", "\"rgbww\"", "\"xy\"", "\"white\""
+    };
+    skip(&modes);
+    if (modes.at == modes.end || *modes.at++ != '[') return 0;
+    skip(&modes);
+    while (modes.at < modes.end && *modes.at == '"') {
+        const uint8_t *start = modes.at;
+        if (!string(&modes)) return 0;
+        for (unsigned i = 0; i < sizeof(supported_modes) / sizeof(supported_modes[0]); ++i)
+            if (equals((span){start, modes.at}, supported_modes[i])) return 1;
+        skip(&modes);
+        if (modes.at == modes.end || *modes.at++ != ',') break;
+        skip(&modes);
+    }
+    return 0;
+}
+
 int ha_state_string(const uint8_t *json, size_t size, char *out, size_t capacity) {
     return capacity && text((span){json, json + size}, out, capacity, 0);
 }
@@ -176,7 +207,10 @@ static int entity_from(span object, ha_entity *entity) {
         !supported(entity->id)) return 0;
     for (const char *c = entity->id; *c; ++c)
         if (!(*c >= 'a' && *c <= 'z') && !digit(*c) && *c != '.' && *c != '_') return 0;
-    if (!text(member(member(object, "attributes"), "friendly_name"), entity->name, sizeof(entity->name), 0))
+    span attributes = member(object, "attributes");
+    entity->dimmable = prefix(entity->id, "light.") && can_dim(member(attributes, "supported_color_modes"));
+    entity->brightness = entity->dimmable ? read_brightness(member(attributes, "brightness")) : -1;
+    if (!text(member(attributes, "friendly_name"), entity->name, sizeof(entity->name), 0))
         entity->name[0] = 0;
     return 1;
 }
