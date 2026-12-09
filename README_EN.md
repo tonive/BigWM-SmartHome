@@ -4,7 +4,7 @@
 
 An open-source smart home controller for BigWM devices, connecting directly to Home Assistant over the local network. The project aims to make frequently used controls, sensor readings, and scenes available from a desktop touchscreen.
 
-**Phase 02 development is in progress. V0.1.0 is the target release.** A 7B probe passed direct Home Assistant access, test helper control, and live WSS updates. The application now displays connection settings on a 7B. Full application integration and recovery from a Wi-Fi outage are pending. [Phase 02 progress](docs/PHASE02_REPORT.md)
+**V0.1.0 is in development.** Direct HTTPS/WSS, encrypted setup, the independent test helper, and favorites have been verified on a 7B. Additional device controls and dashboard features are undergoing acceptance testing. [Test report](docs/TEST_REPORT.md)
 
 This independent third-party project has no confirmed partnership with or endorsement from BigWM, Xiaomi, or Home Assistant.
 
@@ -14,9 +14,9 @@ Existing Home Assistant phone and desktop dashboards already cover occasional us
 
 ## Architecture and devices
 
-Plan A connects the OneOS ELF app directly to a user-managed Home Assistant instance over the LAN. The app plans to use REST for initial state and commands, WebSocket for live updates, and low-frequency REST polling where device testing supports that fallback. Home Assistant manages integrations and automations. The runtime uses two endpoints, BigWM and Home Assistant. [REST API](https://developers.home-assistant.io/docs/api/rest/) · [WebSocket API](https://developers.home-assistant.io/docs/api/websocket/)
+Plan A connects the OneOS ELF app directly to a user-managed Home Assistant instance over the LAN. It uses REST for state and commands, WebSocket for live updates, and low-frequency REST polling when live updates are unavailable. Home Assistant manages integrations and automations. [Architecture](docs/ARCHITECTURE.md)
 
-| Priority | Planned Home Assistant entity types |
+| Priority | Home Assistant entity types |
 | --- | --- |
 | P0 | `light`, `switch`, `fan`, `sensor`, `binary_sensor` |
 | P1 | `climate`, `cover`, `humidifier`, `vacuum`, `scene`, `script`, `input_boolean` |
@@ -29,13 +29,13 @@ Reuse an existing Home Assistant instance or install Home Assistant Container on
 
 For Xiaomi Home devices, install Xiaomi's integration in Home Assistant, authorize it there, and verify that HA can see and operate the entity. Region, model, and integration support determine availability. [Xiaomi Home integration](https://github.com/XiaoMi/ha_xiaomi_home)
 
-## Planned app setup
+## App setup
 
-1. Install a future verified app package on a supported BigWM board and OneOS firmware.
+1. Install the verified development package on a supported BigWM board and OneOS firmware. [Installation guide](docs/INSTALL_GUIDE.md)
 2. Create a Home Assistant long-lived access token using a dedicated non-admin account. Enter the address, port, and token in the app and test the connection.
 3. Configure favorites and available controls. To disconnect, clear the local credential and revoke the token in the Home Assistant profile.
 
-Plain HTTP exposes the token in transit and is planned only as an explicit trusted-LAN option restricted to private IPv4 addresses on compatible firmware. Credential persistence and clearing, board support, and resource budgets remain unverified. The plan limits monitoring to the foreground and prohibits queuing commands during a disconnect.
+Plain HTTP exposes the token in transit. It is restricted to private IPv4 addresses and requires confirmation for each session. Tokens are stored in session memory. Monitoring ends when the app exits, and controls are unavailable while disconnected. [User guide](docs/USER_GUIDE.md)
 
 ## Roadmap
 

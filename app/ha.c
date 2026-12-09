@@ -45,6 +45,33 @@ int ha_endpoint_valid(const char *endpoint) {
     return port > 0 && port <= 65535;
 }
 
+int ha_http_endpoint_valid(const char *endpoint) {
+    if (!prefix(endpoint, "http://")) return 0;
+    const char *at = endpoint + 7;
+    unsigned octets[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned value = 0, digits = 0;
+        if (*at == '0' && digit(at[1])) return 0;
+        while (digit(*at)) {
+            if (++digits > 3) return 0;
+            value = value * 10u + (unsigned)(*at++ - '0');
+        }
+        if (!digits || value > 255) return 0;
+        octets[i] = value;
+        if (i < 3 && *at++ != '.') return 0;
+    }
+    int private = octets[0] == 10 || (octets[0] == 192 && octets[1] == 168) ||
+        (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31);
+    if (!private || (*at && *at++ != ':')) return 0;
+    if (!*at) return at[-1] != ':';
+    unsigned port = 0, digits = 0;
+    while (digit(*at)) {
+        if (++digits > 5) return 0;
+        port = port * 10u + (unsigned)(*at++ - '0');
+    }
+    return !*at && port > 0 && port <= 65535;
+}
+
 int ha_token_valid(const char *token) {
     unsigned segments = 0, length = 0, total = 0;
     for (; *token; ++token) {
@@ -161,10 +188,16 @@ static int text(span field, char *out, size_t limit, int strict) {
     return n != 0;
 }
 
+int ha_display_string(const uint8_t *json, size_t size, char *out, size_t capacity) {
+    out[0] = 0;
+    return text((span){json, json + size}, out, capacity, 0);
+}
+
 static int supported(const char *id) {
     return prefix(id, "light.") || prefix(id, "switch.") || prefix(id, "fan.") ||
            prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.") ||
-           prefix(id, "scene.") || prefix(id, "cover.") || prefix(id, "climate.");
+           prefix(id, "scene.") || prefix(id, "cover.") || prefix(id, "climate.") ||
+           prefix(id, "script.") || prefix(id, "humidifier.") || prefix(id, "vacuum.");
 }
 
 static int read_unsigned(span number, unsigned limit) {
@@ -260,9 +293,13 @@ int ha_update_climate_readings(ha_entity *entity, const uint8_t *json, size_t si
     span current = member(attributes, "current_temperature");
     span target = member(attributes, "temperature");
     span fan = member(attributes, "fan_mode");
+    span low = member(attributes, "target_temp_low"), high = member(attributes, "target_temp_high");
     int16_t old_current = entity->climate_current, old_target = entity->climate_target;
+    int16_t old_low = entity->climate_low, old_high = entity->climate_high;
     if (current.at != current.end) entity->climate_current = read_temperature(current);
     if (target.at != target.end) entity->climate_target = read_temperature(target);
+    if (low.at != low.end) entity->climate_low = read_temperature(low);
+    if (high.at != high.end) entity->climate_high = read_temperature(high);
     int fan_changed = 0;
     if (fan.at != fan.end && !equals(fan, entity->climate_fan)) {
         int had_fan = entity->climate_fan[0] != 0;
@@ -270,7 +307,8 @@ int ha_update_climate_readings(ha_entity *entity, const uint8_t *json, size_t si
         if (!has_fan) entity->climate_fan[0] = 0;
         fan_changed = had_fan || has_fan;
     }
-    return fan_changed || old_current != entity->climate_current || old_target != entity->climate_target;
+    return fan_changed || old_current != entity->climate_current || old_target != entity->climate_target ||
+        old_low != entity->climate_low || old_high != entity->climate_high;
 }
 
 static unsigned fan_speed_count(span step) {
@@ -384,10 +422,11 @@ static int entity_from(span object, ha_entity *entity) {
         if (features >= 0) entity->cover_features = (uint8_t)features & 15u;
         entity->cover_position = read_unsigned(member(attributes, "current_position"), 100);
     }
-    entity->climate_modes = entity->climate_unit = 0;
+    entity->climate_modes = entity->climate_unit = entity->climate_temperature_features = 0;
     entity->climate_fan_count = 0;
     entity->climate_fan[0] = 0;
     entity->climate_current = entity->climate_target = entity->climate_min = entity->climate_max = HA_TEMP_UNKNOWN;
+    entity->climate_low = entity->climate_high = HA_TEMP_UNKNOWN;
     entity->climate_step = 0;
     if (ha_is_climate(entity)) {
         entity->climate_modes = climate_mode_mask(member(attributes, "hvac_modes"));
@@ -395,14 +434,35 @@ static int entity_from(span object, ha_entity *entity) {
         entity->climate_unit = equals(unit, "\"°C\"") ? 'C' : equals(unit, "\"°F\"") ? 'F' : 0;
         ha_update_climate_readings(entity, attributes.at, (size_t)(attributes.end - attributes.at));
         int features = read_unsigned(member(attributes, "supported_features"), 65535);
+        if (features >= 0) entity->climate_temperature_features = (uint8_t)features & 3;
         if (features >= 0 && (features & 8)) climate_fan_options(entity, member(attributes, "fan_modes"));
-        if (features >= 0 && (features & 1)) {
+        if (features >= 0 && (features & 3)) {
             entity->climate_min = read_temperature(member(attributes, "min_temp"));
             entity->climate_max = read_temperature(member(attributes, "max_temp"));
             int step = read_temperature(member(attributes, "target_temp_step"));
             if (step > 0) entity->climate_step = (int16_t)step;
         }
     }
+    entity->humidity_current = entity->humidity_target = entity->humidity_min = entity->humidity_max = -1;
+    entity->humidity_step = 0;
+    entity->vacuum_features = 0;
+    if (ha_is_humidifier(entity)) {
+        entity->humidity_current = read_unsigned(member(attributes, "current_humidity"), 100);
+        entity->humidity_target = read_unsigned(member(attributes, "humidity"), 100);
+        entity->humidity_min = read_unsigned(member(attributes, "min_humidity"), 100);
+        entity->humidity_max = read_unsigned(member(attributes, "max_humidity"), 100);
+        int step = read_unsigned(member(attributes, "target_humidity_step"), 100);
+        entity->humidity_step = step > 0 ? step : 1;
+    }
+    if (ha_is_vacuum(entity)) {
+        int features = read_unsigned(member(attributes, "supported_features"), 65535);
+        if (features >= 0) entity->vacuum_features = (uint16_t)features;
+    }
+    entity->triggered[0] = entity->unit[0] = entity->device_class[0] = entity->last_updated[0] = 0;
+    if (ha_is_script(entity)) text(member(attributes, "last_triggered"), entity->triggered, sizeof(entity->triggered), 1);
+    text(member(attributes, "unit_of_measurement"), entity->unit, sizeof(entity->unit), 0);
+    text(member(attributes, "device_class"), entity->device_class, sizeof(entity->device_class), 1);
+    text(member(object, "last_updated"), entity->last_updated, sizeof(entity->last_updated), 1);
     entity->fan_speed_count = 0;
     entity->fan_percentage = -1;
     entity->oscillating = -1;
@@ -463,6 +523,9 @@ int ha_read_entities(const uint8_t *json, size_t size, ha_entity list[HA_ENTITY_
 }
 
 int ha_is_scene(const ha_entity *entity) { return prefix(entity->id, "scene."); }
+int ha_is_script(const ha_entity *entity) { return prefix(entity->id, "script."); }
+int ha_is_vacuum(const ha_entity *entity) { return prefix(entity->id, "vacuum."); }
+int ha_is_humidifier(const ha_entity *entity) { return prefix(entity->id, "humidifier."); }
 
 int ha_is_cover(const ha_entity *entity) { return prefix(entity->id, "cover."); }
 int ha_is_climate(const ha_entity *entity) { return prefix(entity->id, "climate."); }
@@ -471,10 +534,21 @@ int ha_climate_temperature_available(const ha_entity *entity) {
     const char *end = entity->state;
     while (*end) ++end;
     const span state = {(const uint8_t *)entity->state, (const uint8_t *)end};
-    return entity->climate_min != HA_TEMP_UNKNOWN && entity->climate_max > entity->climate_min &&
+    return (entity->climate_temperature_features & 1) && entity->climate_min != HA_TEMP_UNKNOWN &&
+        entity->climate_max > entity->climate_min &&
         entity->climate_step > 0 && entity->climate_target >= entity->climate_min &&
         entity->climate_target <= entity->climate_max &&
         (equals(state, "heat") || equals(state, "cool"));
+}
+
+int ha_climate_range_available(const ha_entity *entity) {
+    const char *end = entity->state;
+    while (*end) ++end;
+    return (entity->climate_temperature_features & 2) &&
+        equals((span){(const uint8_t *)entity->state, (const uint8_t *)end}, "heat_cool") &&
+        entity->climate_min != HA_TEMP_UNKNOWN && entity->climate_step > 0 &&
+        entity->climate_low >= entity->climate_min && entity->climate_low < entity->climate_high &&
+        entity->climate_high <= entity->climate_max;
 }
 
 int ha_cover_moving(const ha_entity *entity) {
@@ -510,17 +584,22 @@ const char *ha_service(const ha_entity *entity) {
     while (*end) ++end;
     const span state = {(const uint8_t *)entity->state, (const uint8_t *)end};
     if (ha_is_scene(entity)) return ha_scene_logged(entity) || equals(state, "unknown") ? "scene" : 0;
+    if (ha_is_script(entity)) return equals(state, "off") ? "script" : 0;
+    if (ha_is_vacuum(entity))
+        return entity->vacuum_features && !equals(state, "unavailable") && !equals(state, "unknown") &&
+            !equals(state, "error") ? "vacuum" : 0;
     if (ha_is_cover(entity))
         return entity->cover_features && (equals(state, "open") || equals(state, "closed") || ha_cover_moving(entity)) ?
             "cover" : 0;
     if (ha_is_climate(entity))
         return !equals(state, "unavailable") && !equals(state, "unknown") &&
-            (entity->climate_modes || ha_climate_temperature_available(entity) ||
+            (entity->climate_modes || ha_climate_temperature_available(entity) || ha_climate_range_available(entity) ||
              (entity->climate_fan_count && !equals(state, "off"))) ? "climate" : 0;
     if (!equals(state, "on") && !equals(state, "off")) return 0;
     if (prefix(entity->id, "light.")) return "light";
     if (prefix(entity->id, "switch.")) return "switch";
     if (prefix(entity->id, "fan.")) return "fan";
+    if (ha_is_humidifier(entity)) return "humidifier";
     if (prefix(entity->id, "input_boolean.")) return "input_boolean";
     return 0;
 }

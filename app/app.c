@@ -10,31 +10,39 @@ static const dawan_module_info module = {
 
 enum page { STARTING, SETUP, PAIRING, DASHBOARD };
 enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, SAVE_FAVORITES,
-                 VERIFY_FAVORITES, READ_LIST, READ_CONTROL_START, SET_STATE, VERIFY_STATE };
+                 VERIFY_FAVORITES, FORGET_ENDPOINT, READ_LIST, READ_CONTROL_START, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
               KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314,
               LIGHT_SETTING = 315, COVER_OPEN = 320, COVER_CLOSE, COVER_STOP, COVER_STOP_WHILE_MOVING,
               CLIMATE_DOWN, CLIMATE_UP, CLIMATE_FAN_OPEN, CLIMATE_FAN_BACK,
-              CLIMATE_FAN_PREV, CLIMATE_FAN_NEXT, CLIMATE_MODE_BASE = 340, CLIMATE_FAN_BASE = 350 };
+              CLIMATE_FAN_PREV, CLIMATE_FAN_NEXT, CLIMATE_MODE_BASE = 340, CLIMATE_FAN_BASE = 350,
+              RANGE_LOW_DOWN = 370, RANGE_LOW_UP, RANGE_HIGH_DOWN, RANGE_HIGH_UP, CLIMATE_RANGE_VIEW,
+              HUMIDITY_DOWN, HUMIDITY_UP, HUMIDITY_POWER, VACUUM_BASE = 380,
+              HOME_OPTIONS = 390, SHOW_ENVIRONMENT, SHOW_HIDDEN, REFRESH_INTERVAL, DEFAULT_HOME, NEXT_ROOM,
+              DETAIL_BACK, DETAIL_HIDE, DETAIL_UP, DETAIL_DOWN, CLEAR_TOKEN, FORGET_PROFILE, CONFIRM_FORGET,
+              CONFIRM_HTTP, DETAIL_BASE = 420 };
 enum { VISIBLE_ROWS = 6 };
 enum { CLIMATE_FAN_PAGE_SIZE = 4 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
 enum light_setting { LIGHT_LEVEL, LIGHT_KELVIN, LIGHT_COLOR };
-enum climate_change { CLIMATE_NONE, CLIMATE_TEMPERATURE, CLIMATE_MODE, CLIMATE_FAN };
+enum climate_change { CLIMATE_NONE, CLIMATE_TEMPERATURE, CLIMATE_MODE, CLIMATE_FAN, CLIMATE_RANGE };
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
 static const char search_keys[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
-static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关", "场景", "窗帘", "空调"};
-static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean.", "scene.", "cover.", "climate."};
+static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关",
+    "场景", "窗帘", "空调", "脚本", "加湿与除湿", "扫地机器人"};
+static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean.",
+    "scene.", "cover.", "climate.", "script.", "humidifier.", "vacuum."};
 static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
 static char query[64];
 static char control_target[HA_ENTITY_ID_SIZE];
-static char scene_before[sizeof(((ha_entity *)0)->state)];
+static char scene_before[sizeof(((ha_entity *)0)->triggered)];
 static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + HA_CLIMATE_FAN_SIZE + 48];
 static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
-static char favorite_record[HA_ENDPOINT_SIZE + HA_ENTITY_LIMIT * HA_ENTITY_ID_SIZE + 8];
+static char hidden_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
+static char favorite_record[8192];
 static uint8_t response[65536];
 static ha_entity entities[HA_ENTITY_LIMIT], staging[HA_ENTITY_LIMIT];
 static dawan_ui_node nodes[PAIR_TILE_COUNT + 8];
@@ -44,8 +52,13 @@ static enum control_feedback feedback;
 static uint32_t revision;
 static uint64_t job_id, refresh_at, live_retry_at, catalog_at, control_note_until, now;
 static unsigned count, first, favorite_count, failures, node_count;
+static unsigned hidden_count, refresh_preference;
+static int show_hidden, show_environment, home_options, home_favorites, detail = -1, forget_pending, forget_confirm;
+static int http_confirm, http_session;
+static char room_filter[64];
+static uint64_t latest_sync;
 static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on, frame_ready;
-static int settings_pending, search_editor, favorites_ready;
+static int settings_pending, search_editor, favorites_ready, resume_pending;
 static int requested_scene;
 static unsigned category;
 static unsigned requested_level;
@@ -55,6 +68,9 @@ static uint64_t cover_read_at, cover_deadline;
 static enum climate_change climate_change;
 static unsigned climate_mode;
 static int climate_value;
+static int climate_range_open, climate_low, climate_high;
+static int requested_humidity;
+static unsigned vacuum_command;
 static int climate_fan_open;
 static unsigned climate_fan_first;
 static char climate_fan_choice[HA_CLIMATE_FAN_SIZE];
@@ -65,6 +81,11 @@ static const char *const brightness_labels[] = {"25%", "50%", "75%", "100%"};
 static const unsigned colors[] = {0xff0000, 0x00ff00, 0x0000ff, 0xff00ff};
 static const char *const color_labels[] = {"红色", "绿色", "蓝色", "紫色"};
 static const char *const climate_labels[] = {"关闭", "制热", "制冷", "冷热范围", "自动", "除湿", "送风"};
+static const unsigned vacuum_features[] = {HA_VACUUM_START, HA_VACUUM_PAUSE, HA_VACUUM_STOP, HA_VACUUM_RETURN};
+static const char *const vacuum_labels[] = {"开始清扫", "暂停清扫", "停止清扫", "返回基站"};
+static const char *const vacuum_routes[] = {"/start", "/pause", "/stop", "/return_to_base"};
+static const unsigned refresh_ms[] = {5000, 15000, 30000};
+static const char *const refresh_labels[] = {"备用刷新 5 秒", "备用刷新 15 秒", "备用刷新 30 秒"};
 static const char *notice, *endpoint_key, *favorites_key;
 
 static void wipe(volatile void *buffer, size_t size) {
@@ -187,34 +208,70 @@ static void card_label(int x, int y, int width, int height, int size, const char
     if (!action) n->background = surface;
 }
 
-static int favorite_index(const char *id) {
-    for (unsigned i = 0; i < favorite_count; ++i) if (same(favorite_ids[i], id)) return (int)i;
+static int preference_index(const char list[][HA_ENTITY_ID_SIZE], unsigned size, const char *id) {
+    for (unsigned i = 0; i < size; ++i) if (same(list[i], id)) return (int)i;
     return -1;
 }
 
+static int favorite_index(const char *id) { return preference_index(favorite_ids, favorite_count, id); }
+static int hidden_index(const char *id) { return preference_index(hidden_ids, hidden_count, id); }
+
+static void remove_preference(char list[][HA_ENTITY_ID_SIZE], unsigned *size, unsigned index) {
+    --*size;
+    for (; index < *size; ++index) copy(list[index], list[index + 1]);
+}
+
+static int space_for_preference(const char *id) {
+    size_t bytes = length(endpoint) + 9 + length(id) + 2;
+    for (unsigned i = 0; i < favorite_count; ++i) bytes += length(favorite_ids[i]) + 2;
+    for (unsigned i = 0; i < hidden_count; ++i) bytes += length(hidden_ids[i]) + 2;
+    return bytes < sizeof(favorite_record);
+}
+
 static size_t encode_favorites(void) {
-    char *out = copy(copy(favorite_record, "BWS1\n"), endpoint);
+    char *out = copy(copy(favorite_record, "BWS2\n"), endpoint);
+    *out++ = '\n';
+    *out++ = (char)('0' + refresh_preference);
+    *out++ = (char)('0' + home_favorites);
     *out++ = '\n';
     for (unsigned i = 0; i < favorite_count; ++i) {
-        out = copy(out, favorite_ids[i]);
+        out = copy(copy(out, "+"), favorite_ids[i]);
+        *out++ = '\n';
+    }
+    for (unsigned i = 0; i < hidden_count; ++i) {
+        out = copy(copy(out, "-"), hidden_ids[i]);
         *out++ = '\n';
     }
     return (size_t)(out - favorite_record);
 }
 
 static int decode_favorites(const uint8_t *data, size_t bytes) {
-    const char version[] = "BWS1\n";
     const uint8_t *cursor = data, *end = data + bytes;
-    unsigned loaded = 0;
-    wipe(favorite_ids, sizeof(favorite_ids));
-    favorite_count = 0;
-    for (unsigned i = 0; version[i]; ++i)
-        if (cursor == end || *cursor++ != (uint8_t)version[i]) return 0;
+    unsigned stars = 0, hidden = 0, interval = 0;
+    int use_favorites = 0;
+    favorite_count = hidden_count = refresh_preference = 0;
+    home_favorites = 0;
+    if (bytes < 5 || bytes >= sizeof(favorite_record) || cursor[0] != 'B' || cursor[1] != 'W' || cursor[2] != 'S' ||
+        (cursor[3] != '1' && cursor[3] != '2') || cursor[4] != '\n') return 0;
+    int modern = cursor[3] == '2';
+    cursor += 5;
     for (unsigned i = 0; endpoint[i]; ++i)
         if (cursor == end || *cursor++ != (uint8_t)endpoint[i]) return 0;
     if (cursor == end || *cursor++ != '\n') return 0;
-    while (cursor < end && loaded < HA_ENTITY_LIMIT) {
-        char *id = favorite_ids[loaded];
+    if (modern) {
+        if (end - cursor < 3 || cursor[0] < '0' || cursor[0] > '2' ||
+            (cursor[1] != '0' && cursor[1] != '1') || cursor[2] != '\n') return 0;
+        interval = cursor[0] - '0';
+        use_favorites = cursor[1] - '0';
+        cursor += 3;
+    }
+    while (cursor < end) {
+        int star = !modern || *cursor == '+';
+        if (modern && *cursor != '+' && *cursor != '-') return 0;
+        if (modern) ++cursor;
+        unsigned *loaded = star ? &stars : &hidden;
+        if (*loaded == HA_ENTITY_LIMIT) return 0;
+        char *id = star ? favorite_ids[*loaded] : hidden_ids[*loaded];
         unsigned size = 0, dot = 0;
         while (cursor < end && *cursor != '\n') {
             uint8_t c = *cursor++;
@@ -227,11 +284,14 @@ static int decode_favorites(const uint8_t *data, size_t bytes) {
             id[size++] = (char)c;
         }
         if (cursor == end || !dot || dot + 1 == size) return 0;
+        id[size] = 0;
         ++cursor;
-        ++loaded;
+        ++*loaded;
     }
-    if (cursor != end) return 0;
-    favorite_count = loaded;
+    favorite_count = stars;
+    hidden_count = hidden;
+    refresh_preference = interval;
+    home_favorites = use_favorites;
     return 1;
 }
 
@@ -248,10 +308,29 @@ static int contains(const char *text, const char *pattern) {
 }
 
 static int matches_filters(const ha_entity *entity) {
+    if ((hidden_index(entity->id) >= 0) != show_hidden) return 0;
+    if (room_filter[0] && !same(room_filter, live_room((unsigned)(entity - entities)))) return 0;
+    if (show_environment) {
+        const char *kind = entity->device_class;
+        if (!(same(kind, "temperature") || same(kind, "humidity") || same(kind, "aqi") ||
+              same(kind, "pm25") || same(kind, "pm10") || same(kind, "carbon_dioxide") ||
+              same(kind, "voc") || same(kind, "volatile_organic_compounds") ||
+              same(kind, "power") || same(kind, "energy") || same(kind, "door") ||
+              same(kind, "window") || same(kind, "opening"))) return 0;
+    }
     if (favorites_only && favorite_index(entity->id) < 0) return 0;
     const char *id = entity->id, *domain = domains[category];
     while (*domain && *domain == *id) { ++domain; ++id; }
     return !*domain && (contains(entity->id, query) || contains(entity->name, query));
+}
+
+static unsigned dashboard_order(unsigned order) {
+    if (!favorites_only || show_hidden) return order;
+    if (order < favorite_count) {
+        for (unsigned i = 0; i < count; ++i)
+            if (same(favorite_ids[order], entities[i].id)) return i;
+    }
+    return count;
 }
 
 static unsigned rendered_count(void) {
@@ -263,6 +342,8 @@ static unsigned rendered_count(void) {
 static void choose_entity(unsigned index);
 static int state_current(void);
 static int control_allowed(const ha_entity *entity);
+static int permits_vacuum(const ha_entity *entity, unsigned command);
+static int humidity_available(const ha_entity *entity);
 
 static const char *entity_state_label(const ha_entity *entity) {
     if (ha_is_scene(entity)) {
@@ -270,9 +351,26 @@ static const char *entity_state_label(const ha_entity *entity) {
         if (control_allowed(entity)) return "触发场景";
         return "从收藏中触发";
     }
+    if (ha_is_script(entity)) {
+        if (same(entity->state, "on")) return "脚本运行中";
+        if (same(entity->state, "off")) return control_allowed(entity) ? "运行脚本" : "从收藏中运行";
+    }
+    if (ha_is_vacuum(entity)) {
+        if (same(entity->state, "cleaning")) return "正在清扫";
+        if (same(entity->state, "paused")) return "已暂停";
+        if (same(entity->state, "returning")) return "正在回充";
+        if (same(entity->state, "docked")) return "在基站";
+        if (same(entity->state, "idle")) return "待机";
+        if (same(entity->state, "error")) return "设备故障";
+    }
     if (ha_is_climate(entity)) {
         for (unsigned i = 0; i < HA_CLIMATE_MODE_COUNT; ++i)
             if (same(entity->state, ha_climate_mode(i))) return climate_labels[i];
+    }
+    if (same(entity->device_class, "door") || same(entity->device_class, "window") ||
+        same(entity->device_class, "opening")) {
+        if (same(entity->state, "on")) return "已打开";
+        if (same(entity->state, "off")) return "已关闭";
     }
     if (same(entity->state, "on")) return "已开启";
     if (same(entity->state, "off")) return "已关闭";
@@ -321,8 +419,10 @@ static void render_search(void) {
 static void render_control_result(void) {
     const uint32_t surface = 0x18212b;
     const char *message = feedback == CONTROL_PENDING ? "正在执行并等待回读" :
-        feedback == CONTROL_VERIFIED ? (requested_scene ? "HA 已更新场景触发记录" :
+        feedback == CONTROL_VERIFIED ? (requested_scene == 2 ? "HA 已确认脚本启动" :
+            requested_scene ? "HA 已更新场景触发记录" :
             cover_command ? "窗帘状态已核对" : climate_change ? "空调参数已核对" :
+            vacuum_command ? "扫地机器人状态已核对" : requested_humidity >= 0 ? "目标湿度已核对" :
             requested_oscillation >= 0 ? "摇头状态已核对" :
             requested_kelvin ? "色温已核对" : requested_color ? "颜色已核对" :
             requested_level ? (requested_fan ? "风速已核对" : "亮度已调整，回读一致") :
@@ -392,7 +492,22 @@ static void render_climate_confirmation(const ha_entity *entity) {
     else copy(change, "请选择目标温度或工作模式");
     panel(100, 104, 600, 330, surface);
     card_label(124, 120, 552, 40, 25, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
-    if (climate_fan_open) {
+    if (climate_range_open) {
+        int low = climate_change == CLIMATE_RANGE ? climate_low : entity->climate_low;
+        int high = climate_change == CLIMATE_RANGE ? climate_high : entity->climate_high;
+        int step = entity->climate_step;
+        end = temperature_text(copy(data, "下限 "), low);
+        end = temperature_text(copy(end, "  /  上限 "), high);
+        copy(end, entity->climate_unit == 'C' ? " °C" : entity->climate_unit == 'F' ? " °F" : "");
+        label(124, 194, 264, 40, 19, "返回工作模式", CLIMATE_FAN_BACK);
+        if (ha_climate_range_available(entity)) {
+            if (low - step >= entity->climate_min) label(124, 242, 264, 43, 19, "降低下限", RANGE_LOW_DOWN);
+            if (low + step < high) label(412, 242, 264, 43, 19, "提高下限", RANGE_LOW_UP);
+            if (high - step > low) label(124, 290, 264, 43, 19, "降低上限", RANGE_HIGH_DOWN);
+            if (high + step <= entity->climate_max) label(412, 290, 264, 43, 19, "提高上限", RANGE_HIGH_UP);
+        }
+        copy(change, "确认后同时提交上限和下限");
+    } else if (climate_fan_open) {
         char name[HA_CLIMATE_FAN_SIZE];
         ha_climate_fan_name(entity->climate_fan, name);
         copy(copy(data, "当前风速 "), name[0] ? name : "未上报");
@@ -417,7 +532,9 @@ static void render_climate_confirmation(const ha_entity *entity) {
             if (target + entity->climate_step <= entity->climate_max) label(255, 194, 123, 44, 20, "提高温度", CLIMATE_UP);
         }
         if (entity->climate_fan_count && !same(entity->state, "off"))
-            label(412, 194, 264, 44, 20, "风速设置", CLIMATE_FAN_OPEN);
+            label(549, 194, 127, 44, 20, "风速设置", CLIMATE_FAN_OPEN);
+        if (ha_climate_range_available(entity))
+            label(412, 194, 127, 44, 20, "温度范围", CLIMATE_RANGE_VIEW);
         unsigned visible = 0;
         for (unsigned i = 0; i < HA_CLIMATE_MODE_COUNT; ++i) {
             if (!(entity->climate_modes & (1u << i))) continue;
@@ -437,6 +554,47 @@ static void render_climate_confirmation(const ha_entity *entity) {
     }
 }
 
+static void render_appliance_confirmation(const ha_entity *entity) {
+    const uint32_t surface = 0x18212b;
+    panel(100, 104, 600, 330, surface);
+    card_label(124, 120, 552, 40, 25, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
+    if (ha_is_vacuum(entity)) {
+        card_label(124, 161, 552, 32, 19, entity_state_label(entity), 0, surface, 0x94a3b8);
+        for (unsigned i = 0; i < sizeof(vacuum_features) / sizeof(vacuum_features[0]); ++i) {
+            if (!permits_vacuum(entity, i + 1)) continue;
+            label(124 + (int)(i % 2) * 288, 206 + (int)(i / 2) * 54, 264, 46, 20, vacuum_labels[i], VACUUM_BASE + i);
+            if (vacuum_command == i + 1) nodes[node_count - 1].background = 0x1d3549;
+        }
+        card_label(124, 324, 552, 36, 19, vacuum_command ? vacuum_labels[vacuum_command - 1] : "请选择清扫操作",
+                   0, surface, 0x94a3b8);
+    } else {
+        char value[112];
+        char *out = copy(copy(value, entity_state_label(entity)), "   当前湿度 ");
+        out = entity->humidity_current < 0 ? copy(out, "—") : copy(digits(out, entity->humidity_current), "%");
+        out = copy(out, "   目标 ");
+        int target = requested_humidity >= 0 ? requested_humidity : entity->humidity_target;
+        if (target < 0) copy(out, "—");
+        else copy(digits(out, target), "%");
+        card_label(124, 161, 552, 32, 19, value, 0, surface, 0x94a3b8);
+        if (humidity_available(entity)) {
+            if (target - entity->humidity_step >= entity->humidity_min)
+                label(124, 220, 125, 48, 19, "降低湿度", HUMIDITY_DOWN);
+            if (target + entity->humidity_step <= entity->humidity_max)
+                label(259, 220, 125, 48, 19, "提高湿度", HUMIDITY_UP);
+        }
+        label(412, 220, 264, 48, 19, requested_on ? "选择开启" : "选择关闭", HUMIDITY_POWER);
+        card_label(124, 324, 552, 36, 19, requested_humidity >= 0 ? "将调整目标湿度" :
+                   requested_on ? "将开启设备" : "将关闭设备", 0, surface, 0x94a3b8);
+    }
+    label(124, 367, 264, 48, 21, "取消", CANCEL_CONTROL);
+    unsigned confirm = !ha_is_vacuum(entity) || vacuum_command ? CONFIRM_CONTROL : 0;
+    label(412, 367, 264, 48, 21, "确认", confirm);
+    if (confirm) {
+        nodes[node_count - 1].background = 0x38bdf8;
+        nodes[node_count - 1].foreground = 0x0f141a;
+    }
+}
+
 static void render_dashboard(void) {
     if (feedback != CONTROL_NONE) {
         render_control_result();
@@ -444,6 +602,49 @@ static void render_dashboard(void) {
     }
     if (search_editor) {
         render_search();
+        return;
+    }
+    if (home_options) {
+        const uint32_t surface = 0x18212b;
+        panel(100, 104, 600, 330, surface);
+        card_label(124, 126, 552, 44, 25, "首页设置", 0, surface, 0xf1f5f9);
+        label(124, 190, 264, 52, 20, refresh_labels[refresh_preference], REFRESH_INTERVAL);
+        label(412, 190, 264, 52, 20, home_favorites ? "默认显示收藏" : "默认显示全部", DEFAULT_HOME);
+        label(124, 255, 264, 52, 20, show_hidden ? "返回普通设备" : "管理隐藏设备", SHOW_HIDDEN);
+        label(412, 255, 264, 52, 20, show_environment ? "返回设备列表" : "查看环境与能耗", SHOW_ENVIRONMENT);
+        label(124, 370, 552, 46, 20, "返回", DETAIL_BACK);
+        return;
+    }
+    if (detail >= 0 && (unsigned)detail < count) {
+        const uint32_t surface = 0x18212b;
+        const ha_entity *entity = &entities[detail];
+        char data[160];
+        panel(100, 104, 600, 330, surface);
+        card_label(124, 120, 552, 40, 25, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
+        char *end = copy(copy(data, "状态  "), entity_state_label(entity));
+        if (entity->unit[0]) copy(copy(end, " "), entity->unit);
+        card_label(124, 161, 552, 32, 19, data, 0, surface, 0x94a3b8);
+        copy(copy(data, "房间  "), live_room(detail)[0] ? live_room(detail) : "未分配或不可读取");
+        card_label(124, 193, 552, 32, 19, data, 0, surface, 0x94a3b8);
+        const char *stamp = entity->last_updated[0] ? entity->last_updated : "未上报";
+        copy(copy(data, "上次完整读取的 HA 时间  "), stamp);
+        card_label(124, 225, 552, 32, 17, data, 0, surface, 0x94a3b8);
+        unsigned related = 0;
+        for (unsigned i = 0; i < count && related < 2; ++i) {
+            if (i == (unsigned)detail || !live_same_device(detail, i) ||
+                !(same(entities[i].device_class, "power") || same(entities[i].device_class, "energy"))) continue;
+            copy(copy(copy(copy(data, same(entities[i].device_class, "power") ? "功率  " : "能耗  "),
+                           entity_state_label(&entities[i])), " "), entities[i].unit);
+            card_label(124, 254 + (int)related++ * 25, 552, 26, 17, data, 0, surface, 0x94a3b8);
+        }
+        int star = favorite_index(entity->id);
+        if (favorites_ready && active == IDLE && next == IDLE) {
+            if (star > 0) label(124, 310, 125, 44, 18, "收藏前移", DETAIL_UP);
+            if (star >= 0 && (unsigned)(star + 1) < favorite_count)
+                label(259, 310, 125, 44, 18, "收藏后移", DETAIL_DOWN);
+            label(412, 310, 264, 44, 18, hidden_index(entity->id) >= 0 ? "恢复显示" : "隐藏设备", DETAIL_HIDE);
+        }
+        label(124, 370, 552, 46, 20, "返回", DETAIL_BACK);
         return;
     }
     if (selected >= 0 && (unsigned)selected < count) {
@@ -456,10 +657,14 @@ static void render_dashboard(void) {
             render_climate_confirmation(entity);
             return;
         }
+        if (ha_is_humidifier(entity) || ha_is_vacuum(entity)) {
+            render_appliance_confirmation(entity);
+            return;
+        }
         panel(100, 104, 600, 330, 0x18212b);
         card_label(124, 128, 552, 44, 30, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
         char change[64];
-        if (requested_scene) copy(change, "即将触发此场景");
+        if (requested_scene) copy(change, requested_scene == 2 ? "即将运行此脚本" : "即将触发此场景");
         else if (requested_oscillation >= 0) copy(change, requested_oscillation ? "即将开启摇头" : "即将关闭摇头");
         else if (requested_kelvin) copy(digits(copy(change, "即将开启并设为 "), requested_kelvin), " K");
         else if (requested_color) copy(copy(change, "即将开启并设为 "), color_labels[requested_color - 1]);
@@ -468,7 +673,7 @@ static void render_dashboard(void) {
         else copy(change, requested_on ? "即将开启此设备" : "即将关闭此设备");
         card_label(124, 190, 552, 38, 22, change, 0, 0x18212b, 0xf1f5f9);
         char current[72];
-        if (requested_scene) copy(current, "场景可能同时更改多个设备。");
+        if (requested_scene) copy(current, "自动化步骤可能同时更改多个设备。");
         else copy(copy(current, "当前状态  "), entity_state_label(entity));
         int oscillation_control = requested_fan && same(entity->state, "on") && entity->oscillating >= 0;
         int light_settings = entity->min_kelvin || entity->supports_rgb;
@@ -517,10 +722,11 @@ static void render_dashboard(void) {
         nodes[node_count - 1].foreground = 0x0f141a;
         return;
     }
-    label(16, 88, 155, 44, 18, "设置", SETTINGS);
-    label(183, 88, 151, 44, 18, online ? "刷新" : "立即重连", REFRESH);
-    label(346, 88, 206, 44, 18, favorites_only ? "全部设备" : "我的收藏", SHOW_FAVORITES);
-    label(564, 88, 220, 44, 18, query[0] ? "编辑搜索" : "搜索设备", SEARCH);
+    label(16, 88, 130, 44, 18, "连接设置", SETTINGS);
+    label(156, 88, 124, 44, 18, online ? "刷新" : "立即重连", REFRESH);
+    label(290, 88, 150, 44, 18, favorites_only ? "全部设备" : "我的收藏", SHOW_FAVORITES);
+    label(450, 88, 154, 44, 18, query[0] ? "编辑搜索" : "搜索设备", SEARCH);
+    label(614, 88, 170, 44, 18, show_hidden ? "隐藏设备" : show_environment ? "环境与能耗" : "首页设置", HOME_OPTIONS);
     unsigned visible = 0, skip = first, total = rendered_count();
     if (!total) {
         if (active == READ_LIST || next == READ_LIST) {
@@ -530,7 +736,10 @@ static void render_dashboard(void) {
             label(20, 223, 224, 48, 20, "清除筛选条件", CLEAR_FILTERS);
         } else label(20, 160, 740, 45, 22, online ? "暂无支持的设备" : "连接未就绪，请检查设置", 0);
     }
-    for (unsigned i = 0; i < count && visible < VISIBLE_ROWS; ++i) {
+    unsigned ordered_count = favorites_only && !show_hidden ? favorite_count : count;
+    for (unsigned order = 0; order < ordered_count && visible < VISIBLE_ROWS; ++order) {
+        unsigned i = dashboard_order(order);
+        if (i >= count) continue;
         ha_entity *entity = &entities[i];
         int favorite = favorite_index(entity->id);
         if (!matches_filters(entity)) continue;
@@ -541,16 +750,24 @@ static void render_dashboard(void) {
         int unavailable = same(entity->state, "unavailable") || same(entity->state, "unknown");
         uint32_t surface = online && on ? 0x1d3549 : 0x18212b;
         panel(x, y, 248, 122, surface);
-        card_label(x + 12, y + 10, 224, 34, 22, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
-        unsigned control = active == IDLE && next == IDLE && state_current() && control_allowed(entity) ? ENTITY_BASE + i : 0;
-        card_label(x + 12, y + 65, 135, 46, 18, entity_state_label(entity), control, surface,
+        card_label(x + 12, y + 10, 224, 34, 22, entity->name[0] ? entity->name : entity->id,
+                   DETAIL_BASE + i, surface, 0xf1f5f9);
+        if (live_room(i)[0]) card_label(x + 12, y + 44, 224, 20, 15, live_room(i), 0, surface, 0x94a3b8);
+        unsigned control = !show_hidden && active == IDLE && next == IDLE && state_current() && control_allowed(entity) ? ENTITY_BASE + i : 0;
+        char reading[56];
+        char *end = copy(reading, entity_state_label(entity));
+        if (entity->unit[0] && !unavailable) copy(copy(end, " "), entity->unit);
+        card_label(x + 12, y + 65, 135, 46, 18, reading, control, surface,
                    !online || unavailable ? 0x94a3b8 : on ? 0x22c55e : 0xf1f5f9);
         label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "已收藏" : "收藏",
               favorites_ready && active == IDLE && next == IDLE ? FAVORITE_BASE + i : 0);
     }
     if (first) label(16, 414, 160, 50, 18, "上一页", PREVIOUS);
     if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "下一页", NEXT);
-    if (limited) label(360, 414, 218, 50, 18, "最多显示 64 个设备", 0);
+    int rooms_available = 0;
+    for (unsigned i = 0; i < count && !rooms_available; ++i) rooms_available = live_room(i)[0] != 0;
+    if (rooms_available) label(360, 414, 218, 50, 18, room_filter[0] ? room_filter : "全部房间", NEXT_ROOM);
+    else if (limited) label(360, 414, 218, 50, 18, "最多显示 64 个设备", 0);
     label(590, 414, 194, 50, 18, categories[category], NEXT_CATEGORY);
 }
 
@@ -563,14 +780,33 @@ static void render(const dawan_app_host *host) {
     background->width = 800; background->height = 480;
     background->background = 0x0f141a; background->opacity = 255;
     label(16, 13, 768, 35, 30, "大万 Smart Home", 0);
-    label(20, 53, 760, 32, 18, notice, 0);
+    char freshness[112];
+    if (page == DASHBOARD && !online && latest_sync && now >= latest_sync) {
+        uint64_t elapsed = now - latest_sync;
+        unsigned minutes = (elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed) / 60000u;
+        char *out = copy(freshness, "离线 · 上次同步 ");
+        copy(minutes ? digits(out, minutes) : copy(out, "不到 1"), " 分钟前");
+        label(20, 53, 760, 32, 18, freshness, 0);
+    } else label(20, 53, 760, 32, 18, notice, 0);
     if (page == SETUP) {
-        label(20, 86, 174, 34, 19, "HTTPS 地址", EDIT_ENDPOINT);
+        label(20, 86, 174, 34, 19, "服务器地址", EDIT_ENDPOINT);
         label(204, 86, 159, 34, 19, "访问令牌", EDIT_TOKEN);
+        if (next == IDLE && active == IDLE && endpoint[0]) label(377, 86, 139, 34, 19, "解除绑定", FORGET_PROFILE);
         if (next == IDLE && active == IDLE) label(530, 86, 248, 34, 19, "从电脑配置", PAIR_FROM_PC);
         label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "令牌已输入（隐藏）" : "请输入令牌（隐藏）") : endpoint, 0);
         keyboard();
         if (next == IDLE && active == IDLE) label(550, 429, 228, 37, 19, "连接", CONNECT);
+        if (next == IDLE && active == IDLE && authorization[7]) label(395, 429, 140, 37, 19, "清除令牌", CLEAR_TOKEN);
+        if (forget_confirm || http_confirm) {
+            node_count = 3;
+            panel(100, 104, 600, 330, 0x18212b);
+            card_label(124, 136, 552, 44, 25, forget_confirm ? "解除 Home Assistant 绑定" : "使用局域网 HTTP",
+                       0, 0x18212b, 0xf1f5f9);
+            card_label(124, 205, 552, 38, 19, forget_confirm ? "将清除本机地址、令牌和首页设置。" :
+                       "HTTP 会明文传输令牌。仅在可信局域网继续。", 0, 0x18212b, 0x94a3b8);
+            label(124, 348, 264, 57, 21, "取消", DETAIL_BACK);
+            label(412, 348, 264, 57, 21, forget_confirm ? "确认解除" : "本次允许 HTTP", forget_confirm ? CONFIRM_FORGET : CONFIRM_HTTP);
+        }
     } else if (page == PAIRING) {
         if (pair_show_frame(nodes + node_count)) node_count += PAIR_TILE_COUNT;
         label(20, 429, 180, 37, 19, "取消配对", PAIR_CANCEL);
@@ -602,8 +838,34 @@ static int state_current(void) {
 }
 
 static int control_allowed(const ha_entity *entity) {
-    return ha_service(entity) && (!ha_is_scene(entity) ||
+    return ha_service(entity) && (!(ha_is_scene(entity) || ha_is_script(entity)) ||
         (favorites_only && favorites_ready && favorite_index(entity->id) >= 0));
+}
+
+static int humidity_available(const ha_entity *entity) {
+    return same(entity->state, "on") && entity->humidity_min >= 0 &&
+        entity->humidity_target >= entity->humidity_min && entity->humidity_target <= entity->humidity_max &&
+        entity->humidity_step > 0 && entity->humidity_min < entity->humidity_max;
+}
+
+static int permits_vacuum(const ha_entity *entity, unsigned command) {
+    if (!command || command > sizeof(vacuum_features) / sizeof(vacuum_features[0]) ||
+        !(entity->vacuum_features & vacuum_features[command - 1])) return 0;
+    int cleaning = same(entity->state, "cleaning");
+    int paused = same(entity->state, "paused");
+    int returning = same(entity->state, "returning");
+    int idle = same(entity->state, "idle"), docked = same(entity->state, "docked");
+    if (command == 1) return idle || docked || paused;
+    if (command == 2) return cleaning;
+    if (command == 3) return cleaning || paused || returning;
+    return cleaning || paused || idle;
+}
+
+static int vacuum_arrived(const ha_entity *entity) {
+    if (vacuum_command == 1) return same(entity->state, "cleaning");
+    if (vacuum_command == 2) return same(entity->state, "paused");
+    if (vacuum_command == 3) return same(entity->state, "idle") || same(entity->state, "docked");
+    return same(entity->state, "returning") || same(entity->state, "docked");
 }
 
 static int permits_fan_parameter(const ha_entity *entity) {
@@ -640,6 +902,11 @@ static int permits_climate_change(const ha_entity *entity) {
             if (same(climate_fan_choice, entity->climate_fan_modes[i])) return 1;
         return 0;
     }
+    if (climate_change == CLIMATE_RANGE)
+        return ha_climate_range_available(entity) && climate_low >= entity->climate_min &&
+            climate_high <= entity->climate_max && climate_low < climate_high &&
+            (climate_low - entity->climate_low) % entity->climate_step == 0 &&
+            (climate_high - entity->climate_high) % entity->climate_step == 0;
     return climate_change == CLIMATE_TEMPERATURE && ha_climate_temperature_available(entity) &&
         climate_value >= entity->climate_min && climate_value <= entity->climate_max &&
         (climate_value - entity->climate_target) % entity->climate_step == 0;
@@ -648,14 +915,16 @@ static int permits_climate_change(const ha_entity *entity) {
 static int matches_climate_change(const ha_entity *entity) {
     if (climate_change == CLIMATE_MODE) return same(entity->state, ha_climate_mode(climate_mode));
     if (climate_change == CLIMATE_FAN) return same(entity->climate_fan, climate_fan_choice);
+    if (climate_change == CLIMATE_RANGE) return entity->climate_low == climate_low && entity->climate_high == climate_high;
     return entity->climate_target == climate_value;
 }
 
 static void choose_entity(unsigned index) {
-    if (index >= count || active != IDLE || next != IDLE || !state_current() || !control_allowed(&entities[index])) return;
+    if (index >= count || active != IDLE || next != IDLE || !state_current() ||
+        hidden_index(entities[index].id) >= 0 || !control_allowed(&entities[index])) return;
     selected = (int)index;
     requested_on = same(entities[index].state, "off");
-    requested_scene = ha_is_scene(&entities[index]);
+    requested_scene = ha_is_script(&entities[index]) ? 2 : ha_is_scene(&entities[index]);
     requested_fan = same(ha_service(&entities[index]), "fan");
     requested_oscillation = -1;
     requested_level = 0;
@@ -665,6 +934,10 @@ static void choose_entity(unsigned index) {
     climate_change = CLIMATE_NONE;
     climate_mode = 0;
     climate_value = HA_TEMP_UNKNOWN;
+    climate_range_open = 0;
+    climate_low = climate_high = HA_TEMP_UNKNOWN;
+    requested_humidity = -1;
+    vacuum_command = 0;
     climate_fan_open = 0;
     climate_fan_first = 0;
     climate_fan_choice[0] = 0;
@@ -680,6 +953,7 @@ static void enter_settings(void) {
     selected = -1;
     settings_pending = 0;
     search_editor = 0;
+    http_session = http_confirm = 0;
     status("Connection settings");
 }
 
@@ -692,13 +966,16 @@ static void submit(const dawan_app_host *host) {
         .generation = host->ui.base.instance, .id = ++job_id,
         .url = "", .method = "", .header_name = "", .header_value = "", .key = ""
     };
-    if (op >= HOST_INFO && op <= VERIFY_FAVORITES) {
+    if (op >= HOST_INFO && op <= FORGET_ENDPOINT) {
         job.kind = op == HOST_INFO ? DAWAN_HOST_INFO :
-            op == SAVE_ENDPOINT || op == SAVE_FAVORITES ? DAWAN_KV_PUT : DAWAN_KV_GET;
-        if (op != HOST_INFO) job.key = op >= LOAD_FAVORITES ? favorites_key : endpoint_key;
+            op == SAVE_ENDPOINT || op == SAVE_FAVORITES || op == FORGET_ENDPOINT ? DAWAN_KV_PUT : DAWAN_KV_GET;
+        if (op != HOST_INFO) job.key = op >= LOAD_FAVORITES && op <= VERIFY_FAVORITES ? favorites_key : endpoint_key;
         if (op == SAVE_ENDPOINT) {
             job.body = (const uint8_t *)endpoint;
             job.bytes = length(endpoint);
+        } else if (op == FORGET_ENDPOINT) {
+            job.body = (const uint8_t *)"-";
+            job.bytes = 1;
         } else if (op == SAVE_FAVORITES) {
             job.bytes = (uint32_t)encode_favorites();
             job.body = (const uint8_t *)favorite_record;
@@ -714,7 +991,8 @@ static void submit(const dawan_app_host *host) {
         if (op == SET_STATE) {
             const char *domain = ha_service(&entities[selected]);
             if (!domain || !control_allowed(&entities[selected]) ||
-                (climate_change && !permits_climate_change(&entities[selected]))) {
+                (climate_change && !permits_climate_change(&entities[selected])) ||
+                (vacuum_command && !permits_vacuum(&entities[selected], vacuum_command))) {
                 next = IDLE;
                 selected = -1;
                 feedback = CONTROL_UNKNOWN;
@@ -722,8 +1000,10 @@ static void submit(const dawan_app_host *host) {
                 return;
             }
             const char *service = climate_change == CLIMATE_MODE ? "/set_hvac_mode" :
-                climate_change == CLIMATE_TEMPERATURE ? "/set_temperature" :
+                climate_change == CLIMATE_TEMPERATURE || climate_change == CLIMATE_RANGE ? "/set_temperature" :
                 climate_change == CLIMATE_FAN ? "/set_fan_mode" :
+                vacuum_command ? vacuum_routes[vacuum_command - 1] :
+                requested_humidity >= 0 ? "/set_humidity" :
                 cover_command == HA_COVER_OPEN ? "/open_cover" :
                 cover_command == HA_COVER_CLOSE ? "/close_cover" :
                 cover_command == HA_COVER_STOP ? "/stop_cover" :
@@ -739,6 +1019,11 @@ static void submit(const dawan_app_host *host) {
                 out = temperature_text(copy(out, ",\"temperature\":"), climate_value);
             else if (climate_change == CLIMATE_FAN)
                 out = copy(copy(out, ",\"fan_mode\":"), climate_fan_choice);
+            else if (climate_change == CLIMATE_RANGE) {
+                out = temperature_text(copy(out, ",\"target_temp_low\":"), climate_low);
+                out = temperature_text(copy(out, ",\"target_temp_high\":"), climate_high);
+            } else if (requested_humidity >= 0)
+                out = digits(copy(out, ",\"humidity\":"), requested_humidity);
             else if (cover_command == HA_COVER_POSITION) out = digits(copy(out, ",\"position\":"), cover_position);
             else if (requested_oscillation >= 0)
                 out = copy(copy(out, ",\"oscillating\":"), requested_oscillation ? "true" : "false");
@@ -766,6 +1051,12 @@ static void submit(const dawan_app_host *host) {
     } else if (op == READ_LIST || op == READ_CONTROL_START || op == SET_STATE || op == VERIFY_STATE) {
         offline(op == SET_STATE ? "Control was not submitted. Refreshing connection." :
                 "Request unavailable. Waiting to refresh.");
+    } else if (forget_pending && (op == SAVE_FAVORITES || op == VERIFY_FAVORITES)) {
+        forget_pending = 2;
+        next = FORGET_ENDPOINT;
+    } else if (forget_pending && (op == FORGET_ENDPOINT || op == LOAD_ENDPOINT)) {
+        forget_pending = 0;
+        status("会话已清除，未能核对本机绑定设置。");
     } else if (op == LOAD_ENDPOINT) {
         page = SETUP;
         status("请填写 Home Assistant 地址和令牌。");
@@ -799,10 +1090,17 @@ static void poll(const dawan_app_host *host) {
             next = LOAD_ENDPOINT;
         } else status("Required OneOS services are unavailable.");
     } else if (op == LOAD_ENDPOINT) {
+        if (forget_pending) {
+            int cleared = valid && result.bytes == 1 && response[0] == '-' && forget_pending == 1;
+            forget_pending = 0;
+            status(cleared ? "本机绑定已解除。" : "会话已清除，本机绑定设置未完全核对。");
+            wipe(response, sizeof(response));
+            return;
+        }
         if (valid && result.bytes && result.bytes < sizeof(endpoint)) {
             memcpy(endpoint, response, result.bytes);
             endpoint[result.bytes] = 0;
-            if (!ha_endpoint_valid(endpoint)) wipe(endpoint, sizeof(endpoint));
+            if (!ha_endpoint_valid(endpoint) && !ha_http_endpoint_valid(endpoint)) wipe(endpoint, sizeof(endpoint));
         }
         page = SETUP;
         edit_token = endpoint[0] != 0;
@@ -823,9 +1121,14 @@ static void poll(const dawan_app_host *host) {
                 report(&host->ui.base, 7924, "Nonempty favorites restored at startup");
             }
         }
+        if (page == DASHBOARD) favorites_only = home_favorites;
         favorites_ready = 1;
     } else if (op == SAVE_FAVORITES) {
         if (valid) next = VERIFY_FAVORITES;
+        else if (forget_pending) {
+            forget_pending = 2;
+            next = FORGET_ENDPOINT;
+        }
         else status("Favorites changed for this session. Save unverified.");
     } else if (op == VERIFY_FAVORITES) {
         size_t expected = encode_favorites();
@@ -834,8 +1137,18 @@ static void poll(const dawan_app_host *host) {
             matched = response[i] == (uint8_t)favorite_record[i];
         wipe(favorite_record, sizeof(favorite_record));
         control_note_until = now + 15000;
-        status(matched ? "Favorites saved." : "Favorites changed for this session. Save unverified.");
+        status(matched ? "首页设置已保存。" : "本次会话已更新，未能核对保存结果。");
         if (matched) report(&host->ui.base, 7922, "Favorites saved and read back");
+        if (forget_pending) {
+            if (!matched) forget_pending = 2;
+            next = FORGET_ENDPOINT;
+        }
+    } else if (op == FORGET_ENDPOINT) {
+        if (valid) next = LOAD_ENDPOINT;
+        else {
+            forget_pending = 0;
+            status("会话已清除，未能保存解除绑定。");
+        }
     } else if (result.status == 401 || result.status == 403) {
         wipe(authorization, sizeof(authorization));
         page = SETUP;
@@ -848,6 +1161,16 @@ static void poll(const dawan_app_host *host) {
         unsigned parsed;
         int partial;
         if (valid && result.status == 200 && ha_read_entities(response, result.bytes, staging, &parsed, &partial)) {
+            int catalog_changed = count != parsed;
+            for (unsigned i = 0; !catalog_changed && i < parsed; ++i)
+                catalog_changed = !same(entities[i].id, staging[i].id);
+            if (catalog_changed || !catalog_at || now >= catalog_at) {
+                live_reset_rooms(parsed);
+                if (catalog_changed) {
+                    detail = -1;
+                    room_filter[0] = 0;
+                }
+            }
             memcpy(entities, staging, parsed * sizeof(*entities));
             count = parsed;
             limited = partial;
@@ -855,10 +1178,11 @@ static void poll(const dawan_app_host *host) {
             page = DASHBOARD;
             online = 1;
             failures = 0;
-            refresh_at = now + ha_refresh_delay(0);
+            latest_sync = now;
+            refresh_at = now + refresh_ms[refresh_preference];
             catalog_at = now + 120000;
             if (save_endpoint) { next = SAVE_ENDPOINT; save_endpoint = 0; }
-            if (now >= control_note_until) status("Connected via HTTPS");
+            if (now >= control_note_until) status(http_session ? "已连接 · HTTP 明文" : "已连接 · HTTPS");
         } else {
             offline(result.bytes >= sizeof(response) ? "HA reply exceeds 64 KiB. Controls paused." :
                     "Entity read failed. Controls paused.");
@@ -869,7 +1193,7 @@ static void poll(const dawan_app_host *host) {
             same(entity.id, entities[selected].id) && control_allowed(&entity)) {
             memcpy(&entities[selected], &entity, sizeof(entity));
             if (requested_scene) {
-                copy(scene_before, entity.state);
+                copy(scene_before, requested_scene == 2 ? entity.triggered : entity.state);
                 next = SET_STATE;
             } else if (climate_change) {
                 if (!permits_climate_change(&entity)) {
@@ -880,6 +1204,20 @@ static void poll(const dawan_app_host *host) {
                     selected = -1;
                     feedback = CONTROL_VERIFIED;
                     status("空调当前参数已与选择一致。");
+                } else next = SET_STATE;
+            } else if (vacuum_command || requested_humidity >= 0) {
+                int allowed = vacuum_command ? permits_vacuum(&entity, vacuum_command) :
+                    humidity_available(&entity) && requested_humidity >= entity.humidity_min &&
+                    requested_humidity <= entity.humidity_max &&
+                    (requested_humidity - entity.humidity_target) % entity.humidity_step == 0;
+                if (!allowed) {
+                    selected = -1;
+                    feedback = CONTROL_UNKNOWN;
+                    status("设备当前可用参数已变化，未发送请求。");
+                } else if (!vacuum_command && requested_humidity == entity.humidity_target) {
+                    selected = -1;
+                    feedback = CONTROL_VERIFIED;
+                    status("当前湿度设定已与选择一致。");
                 } else next = SET_STATE;
             } else if (cover_command) {
                 if (!(entity.cover_features & cover_command)) {
@@ -926,22 +1264,29 @@ static void poll(const dawan_app_host *host) {
             memcpy(&entities[selected], &entity, sizeof(entity));
             if (cover_command && ha_service(&entity) && !cover_target_reached(&entity) && now < cover_deadline) {
                 cover_read_at = now + 1000;
-                refresh_at = now + ha_refresh_delay(0);
+                refresh_at = now + refresh_ms[refresh_preference];
                 next = VERIFY_STATE;
                 status("等待窗帘到达目标位置…");
                 wipe(response, sizeof(response));
                 return;
             }
             selected = -1;
-            refresh_at = now + ha_refresh_delay(0);
+            latest_sync = now;
+            refresh_at = now + refresh_ms[refresh_preference];
             int verified = same(entity.state, requested_on || requested_level || requested_kelvin || requested_color ? "on" : "off");
             int missing_level = climate_change == CLIMATE_TEMPERATURE ? entity.climate_target == HA_TEMP_UNKNOWN :
                 climate_change == CLIMATE_FAN ? !entity.climate_fan[0] :
+                climate_change == CLIMATE_RANGE ? entity.climate_low == HA_TEMP_UNKNOWN || entity.climate_high == HA_TEMP_UNKNOWN :
+                requested_humidity >= 0 ? entity.humidity_target < 0 :
                 requested_oscillation >= 0 ? entity.oscillating < 0 :
                 requested_kelvin ? !entity.kelvin : requested_color ? entity.rgb < 0 :
                 requested_level && (requested_fan ? entity.fan_percentage : entity.brightness) < 0;
             if (climate_change) verified = matches_climate_change(&entity);
+            else if (vacuum_command) verified = vacuum_arrived(&entity);
+            else if (requested_humidity >= 0) verified = entity.humidity_target == requested_humidity;
             else if (cover_command) verified = cover_target_reached(&entity);
+            else if (requested_scene == 2)
+                verified = same(entity.state, "on") || (entity.triggered[0] && !same(entity.triggered, scene_before));
             else if (requested_scene)
                 verified = ha_scene_logged(&entity) && !same(entity.state, scene_before);
             else if (requested_oscillation >= 0)
@@ -954,10 +1299,11 @@ static void poll(const dawan_app_host *host) {
                 int expected = (int)((requested_level * 255 + 50) / 100);
                 verified = verified && entity.brightness >= expected - 1 && entity.brightness <= expected + 1;
             }
-            feedback = missing_level || ((cover_command || requested_scene) && !verified) ? CONTROL_UNKNOWN :
+            feedback = missing_level || ((cover_command || requested_scene || vacuum_command) && !verified) ? CONTROL_UNKNOWN :
                 verified ? CONTROL_VERIFIED : CONTROL_DIFFERS;
             control_note_until = now + 20000;
             status(cover_command ? (verified ? "窗帘状态已核对。" : "未确认窗帘到达目标状态。") :
+                   requested_scene == 2 ? (verified ? "已核对脚本启动。" : "未确认脚本启动。") :
                    requested_scene ? (verified ? "已核对 HA 场景触发记录。" : "未读到新的场景触发记录。") :
                    missing_level ? "Home Assistant 未返回所请求的设备参数。" :
                    verified ? "控制状态已核对。" : "Home Assistant 回读状态与请求不一致。");
@@ -974,14 +1320,18 @@ static void connect_to_ha(void) {
     static const char prefix[] = "Bearer ";
     for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
     page = DASHBOARD;
-    count = first = failures = favorite_count = 0;
+    count = first = failures = favorite_count = hidden_count = refresh_preference = 0;
     online = 0;
     live_retry_at = 0;
     control_note_until = 0;
     category = 0;
     search_editor = 0;
     feedback = CONTROL_NONE;
-    favorites_ready = favorites_only = 0;
+    favorites_ready = favorites_only = home_favorites = home_options = show_environment = show_hidden = 0;
+    detail = -1;
+    latest_sync = catalog_at = 0;
+    room_filter[0] = 0;
+    live_reset_rooms(0);
     wipe(favorite_ids, sizeof(favorite_ids));
     query[0] = 0;
     selected = -1;
@@ -1007,7 +1357,34 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
     if (page == SETUP && active == IDLE && next == IDLE) {
         char *field = edit_token ? authorization + 7 : endpoint;
         unsigned capacity = edit_token ? sizeof(authorization) - 7 : sizeof(endpoint);
-        if (action == PAIR_FROM_PC) {
+        if (http_confirm) {
+            http_confirm = 0;
+            if (action == CONFIRM_HTTP && ha_http_endpoint_valid(endpoint) && ha_token_valid(authorization + 7)) {
+                http_session = 1;
+                connect_to_ha();
+            }
+        } else if (forget_confirm) {
+            if (action == CONFIRM_FORGET) {
+                wipe(endpoint, sizeof(endpoint));
+                wipe(authorization, sizeof(authorization));
+                wipe(favorite_ids, sizeof(favorite_ids));
+                wipe(hidden_ids, sizeof(hidden_ids));
+                wipe(entities, sizeof(entities));
+                favorite_count = hidden_count = refresh_preference = count = 0;
+                home_favorites = edit_token = 0;
+                latest_sync = 0;
+                live_reset_rooms(0);
+                forget_pending = 1;
+                next = SAVE_FAVORITES;
+                status("正在解除本机绑定…");
+            }
+            forget_confirm = 0;
+        } else if (action == FORGET_PROFILE && endpoint_key) {
+            forget_confirm = 1;
+        } else if (action == CLEAR_TOKEN) {
+            wipe(authorization, sizeof(authorization));
+            status("本机会话令牌已清除。");
+        } else if (action == PAIR_FROM_PC) {
             if (pair_begin(stream)) {
                 page = PAIRING;
                 frame_ready = 0;
@@ -1015,9 +1392,14 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             } else status("暂时无法开启加密配对。");
         } else if (action == EDIT_ENDPOINT || action == EDIT_TOKEN) edit_token = action == EDIT_TOKEN;
         else if (action == CONNECT) {
-            if (!ha_endpoint_valid(endpoint)) status("Use https://host with an optional port.");
+            if (!ha_endpoint_valid(endpoint) && !ha_http_endpoint_valid(endpoint))
+                status("请输入 HTTPS 地址或私有 IPv4 HTTP 地址。");
             else if (!ha_token_valid(authorization + 7)) status("Enter a valid Home Assistant access token.");
-            else connect_to_ha();
+            else if (ha_http_endpoint_valid(endpoint)) http_confirm = 1;
+            else {
+                http_session = 0;
+                connect_to_ha();
+            }
         } else edit_field(field, capacity, action);
         dirty = 1;
     } else if (page == DASHBOARD) {
@@ -1037,6 +1419,56 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 feedback = CONTROL_NONE;
                 dirty = 1;
             }
+            return;
+        }
+        if (home_options) {
+            if (action == DETAIL_BACK) home_options = 0;
+            else if ((action == REFRESH_INTERVAL || action == DEFAULT_HOME) &&
+                     favorites_ready && active == IDLE && next == IDLE) {
+                if (action == REFRESH_INTERVAL) {
+                    refresh_preference = (refresh_preference + 1) % (sizeof(refresh_ms) / sizeof(refresh_ms[0]));
+                    if (online) refresh_at = now + refresh_ms[refresh_preference];
+                } else home_favorites = !home_favorites;
+                next = SAVE_FAVORITES;
+            } else if (action == SHOW_HIDDEN || action == SHOW_ENVIRONMENT) {
+                show_hidden = action == SHOW_HIDDEN && !show_hidden;
+                show_environment = action == SHOW_ENVIRONMENT && !show_environment;
+                favorites_only = category = first = 0;
+                query[0] = room_filter[0] = 0;
+                home_options = 0;
+            }
+            dirty = 1;
+            return;
+        }
+        if (detail >= 0) {
+            if (action == DETAIL_BACK) detail = -1;
+            else if (favorites_ready && active == IDLE && next == IDLE && (unsigned)detail < count) {
+                const char *id = entities[detail].id;
+                int star = favorite_index(id), hidden = hidden_index(id);
+                if (action == DETAIL_HIDE) {
+                    if (hidden >= 0) remove_preference(hidden_ids, &hidden_count, hidden);
+                    else if (hidden_count < HA_ENTITY_LIMIT && space_for_preference(id))
+                        copy(hidden_ids[hidden_count++], id);
+                    else {
+                        status("本机首页设置已到容量上限。");
+                        return;
+                    }
+                    detail = -1;
+                    if (first >= rendered_count()) first = 0;
+                    next = SAVE_FAVORITES;
+                } else if (star >= 0 && (action == DETAIL_UP || action == DETAIL_DOWN)) {
+                    int destination = star + (action == DETAIL_UP ? -1 : 1);
+                    if (destination >= 0 && (unsigned)destination < favorite_count) {
+                        char moving[HA_ENTITY_ID_SIZE];
+                        copy(moving, favorite_ids[star]);
+                        copy(favorite_ids[star], favorite_ids[destination]);
+                        copy(favorite_ids[destination], moving);
+                        first = 0;
+                        next = SAVE_FAVORITES;
+                    }
+                }
+            }
+            dirty = 1;
             return;
         }
         if (search_editor) {
@@ -1063,7 +1495,25 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             next = READ_LIST;
         } else if (action == SHOW_FAVORITES) {
             favorites_only = !favorites_only;
+            show_environment = show_hidden = 0;
             selected = -1;
+            first = 0;
+        } else if (action == HOME_OPTIONS) {
+            selected = -1;
+            home_options = 1;
+        } else if (action == NEXT_ROOM) {
+            unsigned i = 0;
+            if (room_filter[0]) {
+                while (i < count && !same(live_room(i), room_filter)) ++i;
+                if (i < count) ++i;
+            }
+            for (; i < count; ++i) {
+                if (!live_room(i)[0]) continue;
+                unsigned prior = 0;
+                while (prior < i && !same(live_room(prior), live_room(i))) ++prior;
+                if (prior == i) break;
+            }
+            copy(room_filter, i < count ? live_room(i) : "");
             first = 0;
         } else if (action == SEARCH) {
             selected = -1;
@@ -1073,9 +1523,10 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             selected = -1;
             first = 0;
         } else if (action == CLEAR_FILTERS) {
-            favorites_only = 0;
+            favorites_only = show_environment = show_hidden = 0;
             category = first = 0;
             selected = -1;
+            room_filter[0] = 0;
             wipe(query, sizeof(query));
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
@@ -1089,6 +1540,7 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 climate_change = CLIMATE_NONE;
             } else if (action == CLIMATE_FAN_BACK) {
                 climate_fan_open = 0;
+                climate_range_open = 0;
                 climate_change = CLIMATE_NONE;
             } else if (climate_fan_open && action == CLIMATE_FAN_PREV && climate_fan_first) {
                 climate_fan_first -= CLIMATE_FAN_PAGE_SIZE;
@@ -1105,7 +1557,41 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 climate_change = CLIMATE_FAN;
                 copy(climate_fan_choice, entity->climate_fan_modes[i]);
             }
-        } else if ((action == CLIMATE_DOWN || action == CLIMATE_UP) && selected >= 0 && !climate_fan_open &&
+        } else if (action >= RANGE_LOW_DOWN && action <= CLIMATE_RANGE_VIEW && selected >= 0 &&
+                   active == IDLE && next == IDLE && ha_climate_range_available(&entities[selected])) {
+            const ha_entity *entity = &entities[selected];
+            if (action == CLIMATE_RANGE_VIEW) {
+                climate_range_open = 1;
+                climate_change = CLIMATE_NONE;
+                climate_low = entity->climate_low;
+                climate_high = entity->climate_high;
+            } else if (climate_range_open) {
+                int adjustment = (action == RANGE_LOW_UP || action == RANGE_HIGH_UP) ?
+                    entity->climate_step : -entity->climate_step;
+                int low = climate_low, high = climate_high;
+                if (action <= RANGE_LOW_UP) low += adjustment;
+                else high += adjustment;
+                if (low >= entity->climate_min && high <= entity->climate_max && low < high) {
+                    climate_low = low;
+                    climate_high = high;
+                    climate_change = CLIMATE_RANGE;
+                }
+            }
+        } else if (action >= HUMIDITY_DOWN && action <= HUMIDITY_POWER && selected >= 0 &&
+                   active == IDLE && next == IDLE && ha_is_humidifier(&entities[selected])) {
+            const ha_entity *entity = &entities[selected];
+            if (action == HUMIDITY_POWER) requested_humidity = -1;
+            else if (humidity_available(entity)) {
+                int value = requested_humidity >= 0 ? requested_humidity : entity->humidity_target;
+                value += action == HUMIDITY_UP ? entity->humidity_step : -entity->humidity_step;
+                if (value >= entity->humidity_min && value <= entity->humidity_max) requested_humidity = value;
+            }
+        } else if (action >= VACUUM_BASE && action < VACUUM_BASE + sizeof(vacuum_features) / sizeof(vacuum_features[0]) &&
+                   selected >= 0 && active == IDLE && next == IDLE && ha_is_vacuum(&entities[selected])) {
+            unsigned command = action - VACUUM_BASE + 1;
+            if (permits_vacuum(&entities[selected], command)) vacuum_command = command;
+        } else if ((action == CLIMATE_DOWN || action == CLIMATE_UP) && selected >= 0 &&
+                 !climate_fan_open && !climate_range_open &&
                  ha_climate_temperature_available(&entities[selected])) {
             const ha_entity *entity = &entities[selected];
             int target = climate_change == CLIMATE_TEMPERATURE ? climate_value : entity->climate_target;
@@ -1115,7 +1601,7 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 climate_value = next_value;
             }
         } else if (action >= CLIMATE_MODE_BASE && action < CLIMATE_MODE_BASE + HA_CLIMATE_MODE_COUNT &&
-                   selected >= 0 && !climate_fan_open && ha_is_climate(&entities[selected])) {
+                   selected >= 0 && !climate_fan_open && !climate_range_open && ha_is_climate(&entities[selected])) {
             unsigned mode = action - CLIMATE_MODE_BASE;
             if (entities[selected].climate_modes & (1u << mode)) {
                 climate_change = CLIMATE_MODE;
@@ -1161,6 +1647,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             int light_color = requested_kelvin || requested_color;
             int valid = requested_scene || (ha_is_climate(entity) ? permits_climate_change(entity) :
                 ha_is_cover(entity) ? (entity->cover_features & cover_command) != 0 :
+                ha_is_vacuum(entity) ? permits_vacuum(entity, vacuum_command) :
+                requested_humidity >= 0 ? humidity_available(entity) :
                 fan_parameter ? permits_fan_parameter(entity) :
                 light_color ? permits_light_color(entity) :
                 requested_level ? entity->dimmable :
@@ -1172,21 +1660,25 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 const ha_entity *entity = &entities[selected];
                 copy(control_target, entity->name[0] ? entity->name : entity->id);
                 feedback = CONTROL_PENDING;
-                next = requested_scene || cover_command || climate_change || fan_parameter || light_color ?
+                next = requested_scene || cover_command || climate_change || vacuum_command ||
+                    requested_humidity >= 0 || fan_parameter || light_color ?
                     READ_CONTROL_START : SET_STATE;
                 status("正在发送控制请求…");
             }
+        } else if (action >= DETAIL_BASE && action < DETAIL_BASE + count && selected < 0) {
+            detail = (int)(action - DETAIL_BASE);
         } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
             choose_entity(action - ENTITY_BASE);
         } else if (action >= FAVORITE_BASE && action < FAVORITE_BASE + count &&
                    favorites_ready && active == IDLE && next == IDLE) {
             const char *id = entities[action - FAVORITE_BASE].id;
             int index = favorite_index(id);
-            if (index >= 0) {
-                --favorite_count;
-                if ((unsigned)index != favorite_count) copy(favorite_ids[index], favorite_ids[favorite_count]);
-            } else if (favorite_count < HA_ENTITY_LIMIT) copy(favorite_ids[favorite_count++], id);
-            else return;
+            if (index >= 0) remove_preference(favorite_ids, &favorite_count, index);
+            else if (favorite_count < HA_ENTITY_LIMIT && space_for_preference(id)) copy(favorite_ids[favorite_count++], id);
+            else {
+                status("本机首页设置已到容量上限。");
+                return;
+            }
             if (first >= rendered_count()) first = 0;
             next = SAVE_FAVORITES;
         }
@@ -1216,16 +1708,25 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         wipe(control_target, sizeof(control_target));
         wipe(scene_before, sizeof(scene_before));
         wipe(favorite_ids, sizeof(favorite_ids));
+        wipe(hidden_ids, sizeof(hidden_ids));
         wipe(favorite_record, sizeof(favorite_record));
         return host->retire_ui(base->instance);
     }
     if (event == DAWAN_START) {
         revision = 0; job_id = 0; page = STARTING; active = IDLE; next = HOST_INFO;
         selected = -1; online = 0; count = first = favorite_count = failures = 0;
+        hidden_count = refresh_preference = 0;
+        detail = -1;
+        show_hidden = show_environment = home_options = home_favorites = forget_pending = forget_confirm = 0;
+        http_session = http_confirm = 0;
+        latest_sync = 0;
+        room_filter[0] = 0;
+        live_reset_rooms(0);
         edit_token = favorites_only = save_endpoint = limited = favorites_ready = 0;
         settings_pending = 0;
         control_note_until = 0;
         search_editor = 0;
+        resume_pending = 0;
         feedback = CONTROL_NONE;
         category = 0;
         requested_level = 0;
@@ -1235,6 +1736,9 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         climate_change = CLIMATE_NONE;
         climate_mode = 0;
         climate_value = HA_TEMP_UNKNOWN;
+        climate_range_open = 0;
+        requested_humidity = -1;
+        vacuum_command = 0;
         light_setting = LIGHT_LEVEL;
         requested_scene = requested_fan = 0;
         requested_oscillation = -1;
@@ -1245,8 +1749,15 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         live_clear();
         status("Starting OneOS services...");
     }
+    uint64_t previous_tick = now;
     dawan_system system = {.size = sizeof(system)};
     if (host->system(base->instance, &system) == DAWAN_OK) now = system.monotonic_ms;
+    if (event == DAWAN_TICK && page == DASHBOARD && previous_tick && now > previous_tick + 75000) {
+        online = 0;
+        refresh_at = now;
+        resume_pending = 1;
+        status("应用已恢复，正在重新读取设备状态…");
+    }
     dawan_ui_event tap = {.size = sizeof(tap)};
     if (host->ui.poll(base->instance, &tap) == DAWAN_OK && tap.revision == revision)
         handle(stream, tap.action);
@@ -1254,6 +1765,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         pair_config configuration;
         int paired = pair_tick(stream, now, &job_id, &configuration);
         if (paired == 1) {
+            http_session = 0;
             wipe(authorization, sizeof(authorization));
             copy(endpoint, configuration.endpoint);
             copy(authorization + 7, configuration.token);
@@ -1268,12 +1780,24 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         }
     }
     if (active != IDLE) poll(host);
+    if (resume_pending && active == IDLE) {
+        resume_pending = 0;
+        if (next == READ_CONTROL_START || next == SET_STATE) {
+            feedback = CONTROL_UNKNOWN;
+            next = IDLE;
+        }
+        if (next == IDLE) {
+            selected = -1;
+            next = READ_LIST;
+        }
+    }
     if (page == DASHBOARD && active == IDLE) {
         if (live_active()) {
             if (!settings_pending && next == IDLE && live_ready() && now >= catalog_at && selected < 0) next = READ_LIST;
             int was_ready = live_ready();
             int result = live_tick(stream, endpoint, authorization + 7, entities, count, now, next != IDLE || settings_pending);
             if (result == LIVE_UPDATED) {
+                if (live_ready()) latest_sync = now;
                 if (!was_ready && live_ready()) {
                     if (now >= control_note_until) status("已连接，实时更新");
                     report(base, 7911, "Live subscription ready");
@@ -1287,7 +1811,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
                 wipe(authorization, sizeof(authorization));
                 status("Connection did not close. Reopen BigWM Smart Home.");
             } else if (result == LIVE_FALLBACK) {
-                if (next != SAVE_FAVORITES) next = IDLE;
+                if (next != SAVE_FAVORITES && next != VERIFY_FAVORITES) next = IDLE;
                 offline("实时连接已断开，正在通过 HTTPS 重连…");
                 live_retry_at = now + 10000;
                 report(base, 7910, "Live connection lost");
@@ -1297,7 +1821,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
             if (now >= refresh_at) {
                 selected = -1;
                 next = READ_LIST;
-            } else if (online && count && now >= live_retry_at && selected < 0) {
+            } else if (!http_session && online && count && now >= live_retry_at && selected < 0) {
                 if (!live_start(stream, endpoint, now, &job_id)) live_retry_at = now + 10000;
             }
         }

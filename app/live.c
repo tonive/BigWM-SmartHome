@@ -8,8 +8,76 @@ static int retire_error, waiting_pong, updated, ready, snapshot;
 static unsigned received;
 static uint8_t incoming[65536], chunk[4096], transmit[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 96];
 static char expected_accept[29];
+static unsigned registry_command, registry_received;
+static char entity_area[HA_ENTITY_LIMIT][48], entity_device[HA_ENTITY_LIMIT][48];
+static char room_name[HA_ENTITY_LIMIT][64];
 
 #include "ws_protocol.inc"
+
+void live_reset_rooms(unsigned entities) {
+    wipe(entity_area, sizeof(entity_area));
+    wipe(entity_device, sizeof(entity_device));
+    wipe(room_name, sizeof(room_name));
+    registry_received = 0;
+    registry_command = entities ? 2 : 0;
+}
+
+const char *live_room(unsigned entity) { return room_name[entity]; }
+int live_same_device(unsigned first, unsigned second) {
+    return entity_device[first][0] && equal((const uint8_t *)entity_device[first], length(entity_device[first]),
+                                            entity_device[second], 0);
+}
+
+static struct json_span next_item(struct json_span *array) {
+    unsigned start = 0, end, depth = 0, quoted = 0;
+    while (start < array->length && (spaces(array->bytes[start]) || array->bytes[start] == ',')) ++start;
+    if (start == array->length || array->bytes[start] != '{') return (struct json_span){NULL, 0};
+    for (end = start; end < array->length; ++end) {
+        uint8_t c = array->bytes[end];
+        if (quoted) {
+            if (c == '\\') ++end;
+            else if (c == '"') quoted = 0;
+        } else if (c == '"') quoted = 1;
+        else if (c == '{' || c == '[') ++depth;
+        else if ((c == '}' || c == ']') && !--depth) {
+            struct json_span item = {array->bytes + start, end - start + 1};
+            array->bytes += end + 1;
+            array->length -= end + 1;
+            return item;
+        }
+    }
+    return (struct json_span){NULL, 0};
+}
+
+static int registry_key(struct json_span item, const char *key, char *out, unsigned capacity) {
+    struct json_span field = member(item, key);
+    return field.length && ha_state_string(field.bytes, field.length, out, capacity);
+}
+
+static void read_registry(unsigned command, struct json_span result, const ha_entity *entities, unsigned count) {
+    struct json_span array = command == 2 ? member(result, "entities") : result;
+    if (!array.length || array.bytes[0] != '[') return;
+    ++array.bytes;
+    --array.length;
+    for (struct json_span item = next_item(&array); item.length; item = next_item(&array)) {
+        char key[HA_ENTITY_ID_SIZE];
+        if (!registry_key(item, command == 2 ? "ei" : command == 3 ? "id" : "area_id", key, sizeof(key))) continue;
+        for (unsigned i = 0; i < count; ++i) {
+            const char *match = command == 2 ? entities[i].id : command == 3 ? entity_device[i] : entity_area[i];
+            if (!equal((const uint8_t *)match, length(match), key, 0)) continue;
+            if (command == 2) {
+                registry_key(item, "ai", entity_area[i], sizeof(entity_area[i]));
+                registry_key(item, "di", entity_device[i], sizeof(entity_device[i]));
+            } else if (command == 3 && !entity_area[i][0]) {
+                registry_key(item, "area_id", entity_area[i], sizeof(entity_area[i]));
+            } else if (command == 4) {
+                struct json_span name = member(item, "name");
+                if (name.length) ha_display_string(name.bytes, name.length, room_name[i], sizeof(room_name[i]));
+            }
+        }
+    }
+    if (command == 4) updated = 1;
+}
 
 static int operation(const dawan_streaming_host *stream, unsigned kind, const char *endpoint,
                      const uint8_t *data, unsigned bytes) {
@@ -74,6 +142,11 @@ static void handle_message(struct json_span message, uint64_t now, ha_entity *en
             phase = LIVE;
             heartbeat = now + 10000;
         }
+    } else if (phase == LIVE && registry_received && is(type, "\"result\"") &&
+               number.length == 1 && number.bytes[0] == '0' + registry_received) {
+        if (is(member(message, "success"), "true")) read_registry(registry_received, member(message, "result"), entities, count);
+        registry_command = registry_received < 4 ? registry_received + 1 : 0;
+        registry_received = 0;
     } else if (phase == LIVE && is(number, "1") && is(type, "\"event\"")) {
         struct json_span event = member(message, "event");
         if (!snapshot) {
@@ -152,9 +225,9 @@ static int send_auth(const dawan_streaming_host *stream, const char *token) {
     return rc;
 }
 
-static int subscribe(const dawan_streaming_host *stream, const ha_entity *entities, unsigned count) {
-    static char request[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 96];
-    char *out = copy(request, "{\"id\":1,\"type\":\"subscribe_entities\",\"entity_ids\":[");
+static int send_entity_request(const dawan_streaming_host *stream, const char *header, const ha_entity *entities, unsigned count) {
+    static char request[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 128];
+    char *out = copy(request, header);
     for (unsigned i = 0; i < count; ++i) {
         if (i) *out++ = ',';
         *out++ = '"';
@@ -172,7 +245,10 @@ int live_ready(void) { return ready; }
 
 void live_clear(void) {
     phase = OFF;
+    if (registry_received) registry_command = !retire_error ? registry_received :
+        registry_received < 4 ? registry_received + 1 : 0;
     ready = snapshot = updated = retire_error = waiting_pong = 0;
+    registry_received = 0;
     wipe(incoming, sizeof(incoming));
     received = 0;
     wipe(chunk, sizeof(chunk));
@@ -253,8 +329,18 @@ int live_tick(const dawan_streaming_host *stream, const char *endpoint, const ch
         rc = send_auth(stream, token);
         if (rc == DAWAN_OK) phase = AUTH_WAIT;
     } else if (phase == SUB_SEND) {
-        rc = subscribe(stream, entities, count);
+        rc = send_entity_request(stream, "{\"id\":1,\"type\":\"subscribe_entities\",\"entity_ids\":[", entities, count);
         if (rc == DAWAN_OK) phase = SUB_WAIT;
+    } else if (phase == LIVE && ready && registry_command && !registry_received) {
+        if (registry_command == 2) {
+            rc = send_entity_request(stream, "{\"id\":2,\"type\":\"config/entity_registry/list_for_display\",\"entity_ids\":[",
+                                     entities, count);
+        } else {
+            const char *request = registry_command == 3 ? "{\"id\":3,\"type\":\"config/device_registry/list\"}" :
+                "{\"id\":4,\"type\":\"config/area_registry/list\"}";
+            rc = send_frame(stream, 1, (const uint8_t *)request, length(request));
+        }
+        if (rc == DAWAN_OK) registry_received = registry_command;
     } else if (phase == LIVE && !waiting_pong && now >= heartbeat) {
         static const uint8_t ping[] = {'b', 'w'};
         rc = send_frame(stream, 9, ping, sizeof(ping));

@@ -2,9 +2,9 @@
 
 [English](README_EN.md)
 
-面向大万设备的开源智能家居控制轻应用。项目计划通过局域网直接连接用户自建的 Home Assistant（HA），在桌面上显示设备状态、控制常用设备并触发场景。
+面向大万设备的开源智能家居控制轻应用。通过局域网直接连接用户自建的 Home Assistant（HA），在桌面上显示设备状态、控制常用设备并触发场景。
 
-**当前状态：Phase 02 开发中，目标版本 V0.1.0。** 探针已验证 7B 直连 Home Assistant、测试开关控制和 WSS 实时推送。应用主体已在 7B 显示连接设置，完整连接流程及实际断网恢复待联调。[Phase 02 进度](docs/PHASE02_REPORT.md)
+**当前状态为 V0.1.0 开发候选。** 7B 已验证 HTTPS/WSS 直连、加密配置、独立测试开关及收藏。新增设备和首页功能正在分项验收。实际断网恢复、设备覆盖和最终视觉验收的状态见 [测试报告](docs/TEST_REPORT.md)。
 
 本项目为独立第三方开源项目，与大万、小米及 Home Assistant 官方没有经确认的合作或授权关系。
 
@@ -18,9 +18,9 @@
 大万 OneOS ELF 轻应用  ⇄  局域网 Home Assistant  ⇄  HA 集成及设备
 ```
 
-采用直连方案 A。应用计划使用 HA REST API 读取初始状态与执行控制，优先使用 WebSocket 同步变更，受限固件按真机测试结果使用低频 REST 轮询。方案只需要大万和 HA 实例，业务运行独立于开发时的 Agent。[REST API](https://developers.home-assistant.io/docs/api/rest/) · [WebSocket API](https://developers.home-assistant.io/docs/api/websocket/)
+采用直连方案 A。应用使用 HA REST API 读取状态和执行控制，优先使用 WebSocket 同步变更，实时连接不可用时采用低频 REST 轮询。日常运行只需大万和 HA 实例。 [系统架构](docs/ARCHITECTURE.md)
 
-## 计划支持的设备
+## 设备类型
 
 | 优先级 | Home Assistant 实体类型 |
 | --- | --- |
@@ -43,13 +43,13 @@
 
 按小米发布的 Xiaomi Home 集成说明在 Home Assistant 中安装集成，并在 HA 侧完成小米授权。先在 HA 核对目标设备是否出现和可操作，大万后续通过同一 HA 实体模型访问。实际覆盖范围取决于地区、型号和集成能力。[Xiaomi Home 集成](https://github.com/XiaoMi/ha_xiaomi_home)
 
-## 安装与配置（计划）
+## 安装与配置
 
-1. 使用经验证的大万型号与 OneOS 固件，安装未来发布的开发包或正式版。
+1. 使用经验证的大万型号与 OneOS 固件，安装开发候选。 [安装指南](docs/INSTALL_GUIDE.md)
 2. 在 HA 的用户资料页面创建长期访问令牌，并使用专用的非管理员账号。应用内填写 HA 地址、端口和令牌后测试连接。
 3. 配置收藏和显示顺序，按实体能力使用控制项。解绑时清除大万本地凭据，并在 HA 用户资料页面撤销令牌。
 
-HTTP 仅在兼容固件支持且用户显式选择可信局域网的私有 IPv4 地址时提供，令牌会以明文穿过该连接。真机安装方式、兼容固件、凭据保管和清除能力待验证。应用退出后暂无后台监控计划，断线期间禁止排队控制命令。
+HTTP 仅在用户为本次会话确认且目标为可信局域网的私有 IPv4 地址时启用，令牌会以明文穿过该连接。令牌仅保存在当前会话内存。大万退出后结束监控，断线期间不接受控制。 [使用指南](docs/USER_GUIDE.md) · [NAS 部署](docs/HA_NAS_SETUP.md) · [PC 和 Linux 部署](docs/HA_PC_SETUP.md) · [米家接入](docs/XIAOMI_HOME_SETUP.md)
 
 ## 路线图
 
