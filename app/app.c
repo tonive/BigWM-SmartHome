@@ -10,7 +10,7 @@ static const dawan_module_info module = {
 
 enum page { STARTING, SETUP, PAIRING, DASHBOARD };
 enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, SAVE_FAVORITES,
-                 VERIFY_FAVORITES, READ_LIST, SET_STATE, VERIFY_STATE };
+                 VERIFY_FAVORITES, READ_LIST, READ_SCENE_START, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
@@ -20,11 +20,12 @@ enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
 static const char search_keys[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
-static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关"};
-static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean."};
+static const char *const categories[] = {"全部类型", "灯光", "开关", "风扇", "传感器", "二值传感器", "测试开关", "场景"};
+static const char *const domains[] = {"", "light.", "switch.", "fan.", "sensor.", "binary_sensor.", "input_boolean.", "scene."};
 static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
 static char query[64];
 static char control_target[HA_ENTITY_ID_SIZE];
+static char scene_before[sizeof(((ha_entity *)0)->state)];
 static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + 48];
 static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
 static char favorite_record[HA_ENDPOINT_SIZE + HA_ENTITY_LIMIT * HA_ENTITY_ID_SIZE + 8];
@@ -39,6 +40,7 @@ static uint64_t job_id, refresh_at, live_retry_at, catalog_at, control_note_unti
 static unsigned count, first, favorite_count, failures, node_count;
 static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on, frame_ready;
 static int settings_pending, search_editor, favorites_ready;
+static int requested_scene;
 static unsigned category;
 static unsigned requested_level;
 static const unsigned brightness_presets[] = {25, 50, 75, 100};
@@ -208,8 +210,14 @@ static unsigned rendered_count(void) {
 
 static void choose_entity(unsigned index);
 static int state_current(void);
+static int control_allowed(const ha_entity *entity);
 
 static const char *entity_state_label(const ha_entity *entity) {
+    if (ha_is_scene(entity)) {
+        if (same(entity->state, "unavailable")) return "不可用";
+        if (control_allowed(entity)) return "触发场景";
+        return "从收藏中触发";
+    }
     if (same(entity->state, "on")) return "已开启";
     if (same(entity->state, "off")) return "已关闭";
     if (same(entity->state, "unavailable") || same(entity->state, "unknown")) return "不可用";
@@ -236,7 +244,7 @@ static void render_search(void) {
         int y = 140 + (int)shown++ * 65;
         panel(16, y, 416, 58, 0x18212b);
         card_label(27, y + 9, 267, 38, 20, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
-        unsigned control = active == IDLE && next == IDLE && state_current() && ha_service(entity) ? ENTITY_BASE + i : 0;
+        unsigned control = active == IDLE && next == IDLE && state_current() && control_allowed(entity) ? ENTITY_BASE + i : 0;
         card_label(302, y + 7, 118, 44, 18, entity_state_label(entity), control, 0x18212b, 0x94a3b8);
     }
     if (!shown) label(26, 165, 395, 42, 20, "未找到设备", 0);
@@ -253,7 +261,7 @@ static void render_search(void) {
 static void render_control_result(void) {
     const uint32_t surface = 0x18212b;
     const char *message = feedback == CONTROL_PENDING ? "正在执行并等待回读" :
-        feedback == CONTROL_VERIFIED ? (requested_level ? "亮度已调整，回读一致" :
+        feedback == CONTROL_VERIFIED ? (requested_scene ? "HA 已更新场景触发记录" : requested_level ? "亮度已调整，回读一致" :
             requested_on ? "已开启，回读一致" : "已关闭，回读一致") :
         feedback == CONTROL_DIFFERS ? "实际状态与请求不一致" : "控制结果未确认";
     uint32_t color = feedback == CONTROL_PENDING ? 0xf59e0b :
@@ -281,11 +289,13 @@ static void render_dashboard(void) {
         panel(100, 104, 600, 330, 0x18212b);
         card_label(124, 128, 552, 44, 30, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
         char change[64];
-        if (requested_level) copy(percent_digits(copy(change, "即将开启并设为 "), requested_level), "%");
+        if (requested_scene) copy(change, "即将触发此场景");
+        else if (requested_level) copy(percent_digits(copy(change, "即将开启并设为 "), requested_level), "%");
         else copy(change, requested_on ? "即将开启此设备" : "即将关闭此设备");
         card_label(124, 190, 552, 38, 22, change, 0, 0x18212b, 0xf1f5f9);
         char current[72];
-        copy(copy(current, "当前状态  "), entity_state_label(entity));
+        if (requested_scene) copy(current, "场景可能同时更改多个设备。");
+        else copy(copy(current, "当前状态  "), entity_state_label(entity));
         card_label(124, 233, 552, 38, 18, current, 0, 0x18212b, 0x94a3b8);
         if (entity->dimmable) {
             for (unsigned i = 0; i < sizeof(brightness_presets) / sizeof(brightness_presets[0]); ++i) {
@@ -294,7 +304,8 @@ static void render_dashboard(void) {
             }
         }
         label(124, 344, 264, 68, 22, "取消", CANCEL_CONTROL);
-        label(412, 344, 264, 68, 22, requested_level ? "确认亮度" : requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL);
+        label(412, 344, 264, 68, 22, requested_scene ? "确认触发" : requested_level ? "确认亮度" :
+              requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL);
         nodes[node_count - 1].background = 0x38bdf8;
         nodes[node_count - 1].foreground = 0x0f141a;
         return;
@@ -324,7 +335,7 @@ static void render_dashboard(void) {
         uint32_t surface = online && on ? 0x1d3549 : 0x18212b;
         panel(x, y, 248, 122, surface);
         card_label(x + 12, y + 10, 224, 34, 22, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
-        unsigned control = active == IDLE && next == IDLE && state_current() && ha_service(entity) ? ENTITY_BASE + i : 0;
+        unsigned control = active == IDLE && next == IDLE && state_current() && control_allowed(entity) ? ENTITY_BASE + i : 0;
         card_label(x + 12, y + 65, 135, 46, 18, entity_state_label(entity), control, surface,
                    !online || unavailable ? 0x94a3b8 : on ? 0x22c55e : 0xf1f5f9);
         label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "已收藏" : "收藏",
@@ -383,11 +394,18 @@ static int state_current(void) {
     return online && (live_ready() || now < refresh_at);
 }
 
+static int control_allowed(const ha_entity *entity) {
+    return ha_service(entity) && (!ha_is_scene(entity) ||
+        (favorites_only && favorites_ready && favorite_index(entity->id) >= 0));
+}
+
 static void choose_entity(unsigned index) {
-    if (index >= count || active != IDLE || next != IDLE || !state_current() || !ha_service(&entities[index])) return;
+    if (index >= count || active != IDLE || next != IDLE || !state_current() || !control_allowed(&entities[index])) return;
     selected = (int)index;
     requested_on = same(entities[index].state, "off");
+    requested_scene = ha_is_scene(&entities[index]);
     requested_level = 0;
+    wipe(scene_before, sizeof(scene_before));
     search_editor = 0;
 }
 
@@ -427,17 +445,17 @@ static void submit(const dawan_app_host *host) {
         job.header_name = "Authorization";
         job.header_value = authorization;
         if (op == READ_LIST) copy(route, "/api/states");
-        if (op == VERIFY_STATE) copy(copy(route, "/api/states/"), entities[selected].id);
+        if (op == READ_SCENE_START || op == VERIFY_STATE) copy(copy(route, "/api/states/"), entities[selected].id);
         if (op == SET_STATE) {
             const char *domain = ha_service(&entities[selected]);
-            if (!domain) {
+            if (!domain || !control_allowed(&entities[selected])) {
                 next = IDLE;
                 selected = -1;
                 feedback = CONTROL_UNKNOWN;
                 status("此设备当前无法控制。");
                 return;
             }
-            copy(copy(copy(route, "/api/services/"), domain), requested_on || requested_level ? "/turn_on" : "/turn_off");
+            copy(copy(copy(route, "/api/services/"), domain), requested_scene || requested_on || requested_level ? "/turn_on" : "/turn_off");
             char *out = copy(copy(copy(body, "{\"entity_id\":\""), entities[selected].id), "\"");
             if (requested_level) out = percent_digits(copy(out, ",\"brightness_pct\":"), requested_level);
             copy(out, "}");
@@ -452,7 +470,7 @@ static void submit(const dawan_app_host *host) {
     if (rc == DAWAN_OK) {
         active = op;
         dirty = 1;
-    } else if (op == READ_LIST || op == SET_STATE || op == VERIFY_STATE) {
+    } else if (op == READ_LIST || op == READ_SCENE_START || op == SET_STATE || op == VERIFY_STATE) {
         offline(op == SET_STATE ? "Control was not submitted. Refreshing connection." :
                 "Request unavailable. Waiting to refresh.");
     } else if (op == LOAD_ENDPOINT) {
@@ -552,6 +570,14 @@ static void poll(const dawan_app_host *host) {
             offline(result.bytes >= sizeof(response) ? "HA reply exceeds 64 KiB. Controls paused." :
                     "Entity read failed. Controls paused.");
         }
+    } else if (op == READ_SCENE_START) {
+        ha_entity scene;
+        if (valid && result.status == 200 && ha_read_entity(response, result.bytes, &scene) &&
+            same(scene.id, entities[selected].id) && control_allowed(&scene)) {
+            copy(scene_before, scene.state);
+            memcpy(&entities[selected], &scene, sizeof(scene));
+            next = SET_STATE;
+        } else offline("未确认场景当前状态，未发送触发请求。");
     } else if (op == SET_STATE) {
         if (valid && result.status == 200) next = VERIFY_STATE;
         else {
@@ -568,13 +594,17 @@ static void poll(const dawan_app_host *host) {
             refresh_at = now + ha_refresh_delay(0);
             int verified = same(entity.state, requested_on || requested_level ? "on" : "off");
             int missing_level = requested_level && entity.brightness < 0;
-            if (requested_level) {
+            if (requested_scene)
+                verified = ha_scene_logged(&entity) && !same(entity.state, scene_before);
+            else if (requested_level) {
                 int expected = (int)((requested_level * 255 + 50) / 100);
                 verified = verified && entity.brightness >= expected - 1 && entity.brightness <= expected + 1;
             }
-            feedback = missing_level ? CONTROL_UNKNOWN : verified ? CONTROL_VERIFIED : CONTROL_DIFFERS;
+            feedback = missing_level || (requested_scene && !verified) ? CONTROL_UNKNOWN :
+                verified ? CONTROL_VERIFIED : CONTROL_DIFFERS;
             control_note_until = now + 20000;
-            status(missing_level ? "Home Assistant 未返回亮度。" :
+            status(requested_scene ? (verified ? "已核对 HA 场景触发记录。" : "未读到新的场景触发记录。") :
+                   missing_level ? "Home Assistant 未返回亮度。" :
                    verified ? "控制状态已核对。" : "Home Assistant 回读状态与请求不一致。");
             report(&host->ui.base, verified ? 7901 : 7902, verified ? "Control state verified" : "Control state differed");
         } else {
@@ -636,7 +666,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else edit_field(field, capacity, action);
         dirty = 1;
     } else if (page == DASHBOARD) {
-        if (active == SET_STATE || active == VERIFY_STATE || next == SET_STATE || next == VERIFY_STATE) return;
+        if ((active >= READ_SCENE_START && active <= VERIFY_STATE) ||
+            (next >= READ_SCENE_START && next <= VERIFY_STATE)) return;
         if (feedback != CONTROL_NONE) {
             if (action == DISMISS_RESULT && feedback != CONTROL_PENDING) {
                 feedback = CONTROL_NONE;
@@ -690,15 +721,16 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             unsigned picked = brightness_presets[action - BRIGHTNESS_BASE];
             requested_level = requested_level == picked ? 0 : picked;
         } else if (action == CONFIRM_CONTROL && selected >= 0 && state_current() && active == IDLE && next == IDLE) {
-            if (!ha_service(&entities[selected]) ||
-                (requested_level ? !entities[selected].dimmable : same(entities[selected].state, requested_on ? "on" : "off"))) {
+            if (!control_allowed(&entities[selected]) ||
+                (!requested_scene && (requested_level ? !entities[selected].dimmable :
+                 same(entities[selected].state, requested_on ? "on" : "off")))) {
                 selected = -1;
                 status("State changed. Select the entity again.");
             } else {
                 const ha_entity *entity = &entities[selected];
                 copy(control_target, entity->name[0] ? entity->name : entity->id);
                 feedback = CONTROL_PENDING;
-                next = SET_STATE;
+                next = requested_scene ? READ_SCENE_START : SET_STATE;
                 status("正在发送控制请求…");
             }
         } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
@@ -739,6 +771,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         wipe(request_url, sizeof(request_url));
         wipe(query, sizeof(query));
         wipe(control_target, sizeof(control_target));
+        wipe(scene_before, sizeof(scene_before));
         wipe(favorite_ids, sizeof(favorite_ids));
         wipe(favorite_record, sizeof(favorite_record));
         return host->retire_ui(base->instance);
@@ -753,6 +786,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         feedback = CONTROL_NONE;
         category = 0;
         requested_level = 0;
+        requested_scene = 0;
         query[0] = 0;
         wipe(endpoint, sizeof(endpoint));
         wipe(authorization, sizeof(authorization));

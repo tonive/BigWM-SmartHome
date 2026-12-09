@@ -163,7 +163,8 @@ static int text(span field, char *out, size_t limit, int strict) {
 
 static int supported(const char *id) {
     return prefix(id, "light.") || prefix(id, "switch.") || prefix(id, "fan.") ||
-           prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.");
+           prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.") ||
+           prefix(id, "scene.");
 }
 
 static int read_brightness(span number) {
@@ -253,10 +254,34 @@ int ha_read_entities(const uint8_t *json, size_t size, ha_entity list[HA_ENTITY_
     return 1;
 }
 
+int ha_is_scene(const ha_entity *entity) { return prefix(entity->id, "scene."); }
+
+int ha_scene_logged(const ha_entity *entity) {
+    if (!ha_is_scene(entity)) return 0;
+    const char *value = entity->state;
+    const char format[] = "####-##-##T##:##:##";
+    for (unsigned i = 0; format[i]; ++i) {
+        if (format[i] == '#' ? !digit(value[i]) : value[i] != format[i]) return 0;
+    }
+    unsigned i = sizeof(format) - 1;
+    if (value[i] == '.') {
+        ++i;
+        if (!digit(value[i])) return 0;
+        while (digit(value[i])) ++i;
+    }
+    if (value[i] == 'Z') return value[i + 1] == 0;
+    if (value[i] != '+' && value[i] != '-') return 0;
+    ++i;
+    for (const char *zone = "##:##"; *zone; ++zone, ++i)
+        if (*zone == '#' ? !digit(value[i]) : value[i] != *zone) return 0;
+    return value[i] == 0;
+}
+
 const char *ha_service(const ha_entity *entity) {
     const char *end = entity->state;
     while (*end) ++end;
     const span state = {(const uint8_t *)entity->state, (const uint8_t *)end};
+    if (ha_is_scene(entity)) return ha_scene_logged(entity) || equals(state, "unknown") ? "scene" : 0;
     if (!equals(state, "on") && !equals(state, "off")) return 0;
     if (prefix(entity->id, "light.")) return "light";
     if (prefix(entity->id, "switch.")) return "switch";

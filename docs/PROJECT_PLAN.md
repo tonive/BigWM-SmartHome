@@ -1,6 +1,6 @@
 # 开发计划
 
-当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 直连 Home Assistant HTTPS、证书校验、真实认证、实体读取、独立测试开关控制及恢复，以及 WSS 实时推送和重新订阅。[Phase 02](PHASE02_REPORT.md) 的主体已通过加密配置、实时订阅、测试开关切换恢复和冷启动加载收藏。实际断网恢复待测。Antigravity 已交付 [UI-001 原生设计](collaboration/UI-001-DESIGN.md)，卡片、搜索和控制反馈已进入原生界面集成。
+当前已完成 [Phase 00](PHASE00_REPORT.md)。[Phase 01](PHASE01_REPORT.md) 已验证 7B 直连 Home Assistant HTTPS、证书校验、真实认证、实体读取、独立测试开关控制及恢复，以及 WSS 实时推送和重新订阅。[Phase 02](PHASE02_REPORT.md) 的主体已通过加密配置、实时订阅、测试开关切换恢复和冷启动加载收藏。实际断网恢复待测。Antigravity 已交付 [UI-001 原生设计](collaboration/UI-001-DESIGN.md)，卡片、搜索和控制反馈已进入原生界面集成。[Phase 05](PHASE05_REPORT.md) 已开始实现 HA 场景。
 
 ## 开发前判断
 
