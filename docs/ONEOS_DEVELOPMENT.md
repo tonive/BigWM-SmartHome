@@ -43,7 +43,7 @@ python "$sdk/skills/wanmo-app-dev/scripts/package_app.py" --kind elf --sdk-root 
 
 ## 从电脑配置连接
 
-开发版保留设备端输入，也可以在 7B 点 **Set up from PC** 并确认一次局域网配对。在安装了 Tk、`pyserial`、`cryptography` 和 `websockets` 的 Python 环境运行下列工具。使用设备识别出的实际端口。
+开发版保留设备端输入，也可以在 7B 点 **从电脑配置** 并确认一次局域网配对。在安装了 Tk、`pyserial`、`cryptography` 和 `websockets` 的 Python 环境运行下列工具。使用设备识别出的实际端口。
 
 ```powershell
 python tools/configure.py --sdk-root "$sdk" --port "$uart"

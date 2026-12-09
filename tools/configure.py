@@ -80,7 +80,7 @@ def read_usb_frame(sdk, port):
                 return read_pair_frame(target)
             except (OSError, ValueError):
                 pass
-    raise ValueError("没有检测到配对画面。请在大万上点 Set up from PC 并允许一次。")
+    raise ValueError("没有检测到配对画面。请在大万上点「从电脑配置」并允许一次。")
 
 
 def send_config(metadata, endpoint, token):

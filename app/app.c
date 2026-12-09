@@ -255,18 +255,18 @@ static void render(const dawan_app_host *host) {
     background->kind = DAWAN_BOX;
     background->width = 800; background->height = 480;
     background->background = 0x0f141a; background->opacity = 255;
-    label(16, 13, 768, 35, 30, "BigWM Smart Home", 0);
+    label(16, 13, 768, 35, 30, "大万 Smart Home", 0);
     label(20, 53, 760, 32, 18, notice, 0);
     if (page == SETUP) {
-        label(20, 86, 174, 34, 19, "HTTPS address", EDIT_ENDPOINT);
-        label(204, 86, 159, 34, 19, "Access token", EDIT_TOKEN);
-        if (next == IDLE && active == IDLE) label(530, 86, 248, 34, 19, "Set up from PC", PAIR_FROM_PC);
-        label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "Token entered (hidden)" : "Enter token (hidden)") : endpoint, 0);
+        label(20, 86, 174, 34, 19, "HTTPS 地址", EDIT_ENDPOINT);
+        label(204, 86, 159, 34, 19, "访问令牌", EDIT_TOKEN);
+        if (next == IDLE && active == IDLE) label(530, 86, 248, 34, 19, "从电脑配置", PAIR_FROM_PC);
+        label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "令牌已输入（隐藏）" : "请输入令牌（隐藏）") : endpoint, 0);
         keyboard();
-        if (next == IDLE && active == IDLE) label(550, 429, 228, 37, 19, "Connect", CONNECT);
+        if (next == IDLE && active == IDLE) label(550, 429, 228, 37, 19, "连接", CONNECT);
     } else if (page == PAIRING) {
         if (pair_show_frame(nodes + node_count)) node_count += PAIR_TILE_COUNT;
-        label(20, 429, 180, 37, 19, "Cancel", PAIR_CANCEL);
+        label(20, 429, 180, 37, 19, "取消配对", PAIR_CANCEL);
     } else if (page == DASHBOARD) {
         render_dashboard();
     }
@@ -351,7 +351,7 @@ static void submit(const dawan_app_host *host) {
                 "Request unavailable. Waiting to refresh.");
     } else if (op == LOAD_ENDPOINT) {
         page = SETUP;
-        status("Enter Home Assistant HTTPS address and token.");
+        status("请填写 Home Assistant 地址和令牌。");
     } else if (op == HOST_INFO) {
         status("OneOS network services unavailable.");
     } else if (op == SAVE_ENDPOINT) {
@@ -389,14 +389,23 @@ static void poll(const dawan_app_host *host) {
         }
         page = SETUP;
         edit_token = endpoint[0] != 0;
-        status("Enter Home Assistant HTTPS address and token.");
+        if (endpoint[0]) {
+            report(&host->ui.base, 7923, "Saved Home Assistant address loaded");
+            next = LOAD_FAVORITES;
+            status("已加载保存的地址。");
+        } else status("请填写 Home Assistant 地址和令牌。");
     } else if (op == SAVE_ENDPOINT) {
         if (!valid) status("Connected. Address could not be saved.");
         else report(&host->ui.base, 7920, "Home Assistant address saved locally");
         next = LOAD_FAVORITES;
     } else if (op == LOAD_FAVORITES) {
-        if (valid && decode_favorites(response, result.bytes))
+        if (valid && decode_favorites(response, result.bytes)) {
             report(&host->ui.base, 7921, "Favorites loaded from app storage");
+            if (page == SETUP && favorite_count) {
+                status("已恢复地址和收藏。请从电脑配置令牌。");
+                report(&host->ui.base, 7924, "Nonempty favorites restored at startup");
+            }
+        }
         favorites_ready = 1;
     } else if (op == SAVE_FAVORITES) {
         if (valid) next = VERIFY_FAVORITES;
@@ -502,8 +511,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             if (pair_begin(stream)) {
                 page = PAIRING;
                 frame_ready = 0;
-                status("Confirm local pairing on this screen.");
-            } else status("Secure pairing unavailable.");
+                status("请在大万上确认一次局域网配对。");
+            } else status("暂时无法开启加密配对。");
         } else if (action == EDIT_ENDPOINT || action == EDIT_TOKEN) edit_token = action == EDIT_TOKEN;
         else if (action == CONNECT) {
             if (!ha_endpoint_valid(endpoint)) status("Use https://host with an optional port.");
@@ -631,7 +640,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
             status(paired == -2 ? "Could not close pairing. Reopen the app." : "Pairing ended. Try again if needed.");
         } else if (!frame_ready && pair_frame_ready()) {
             frame_ready = 1;
-            status("Continue in the setup tool on the connected PC.");
+            status("请在已连接的电脑上完成配置。");
         }
     }
     if (active != IDLE) poll(host);
