@@ -9,7 +9,8 @@ static const dawan_module_info module = {
 };
 
 enum page { STARTING, SETUP, PAIRING, DASHBOARD };
-enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, READ_LIST, SET_STATE, VERIFY_STATE };
+enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, SAVE_FAVORITES,
+                 VERIFY_FAVORITES, READ_LIST, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY,
@@ -23,6 +24,7 @@ static char endpoint[HA_ENDPOINT_SIZE], authorization[519];
 static char query[64];
 static char request_url[HA_ENDPOINT_SIZE + HA_ENTITY_ID_SIZE + 40], body[HA_ENTITY_ID_SIZE + 20];
 static char favorite_ids[HA_ENTITY_LIMIT][HA_ENTITY_ID_SIZE];
+static char favorite_record[HA_ENDPOINT_SIZE + HA_ENTITY_LIMIT * HA_ENTITY_ID_SIZE + 8];
 static uint8_t response[65536];
 static ha_entity entities[HA_ENTITY_LIMIT], staging[HA_ENTITY_LIMIT];
 static dawan_ui_node nodes[PAIR_TILE_COUNT + 8];
@@ -32,9 +34,9 @@ static uint32_t revision;
 static uint64_t job_id, refresh_at, live_retry_at, catalog_at, control_note_until, now;
 static unsigned count, first, favorite_count, failures, node_count;
 static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on, frame_ready;
-static int settings_pending, search_editor;
+static int settings_pending, search_editor, favorites_ready;
 static unsigned category;
-static const char *notice, *endpoint_key;
+static const char *notice, *endpoint_key, *favorites_key;
 
 static void wipe(volatile void *buffer, size_t size) {
     volatile uint8_t *at = buffer;
@@ -121,6 +123,49 @@ static int favorite_index(const char *id) {
     return -1;
 }
 
+static size_t encode_favorites(void) {
+    char *out = copy(copy(favorite_record, "BWS1\n"), endpoint);
+    *out++ = '\n';
+    for (unsigned i = 0; i < favorite_count; ++i) {
+        out = copy(out, favorite_ids[i]);
+        *out++ = '\n';
+    }
+    return (size_t)(out - favorite_record);
+}
+
+static int decode_favorites(const uint8_t *data, size_t bytes) {
+    const char version[] = "BWS1\n";
+    const uint8_t *cursor = data, *end = data + bytes;
+    unsigned loaded = 0;
+    wipe(favorite_ids, sizeof(favorite_ids));
+    favorite_count = 0;
+    for (unsigned i = 0; version[i]; ++i)
+        if (cursor == end || *cursor++ != (uint8_t)version[i]) return 0;
+    for (unsigned i = 0; endpoint[i]; ++i)
+        if (cursor == end || *cursor++ != (uint8_t)endpoint[i]) return 0;
+    if (cursor == end || *cursor++ != '\n') return 0;
+    while (cursor < end && loaded < HA_ENTITY_LIMIT) {
+        char *id = favorite_ids[loaded];
+        unsigned size = 0, dot = 0;
+        while (cursor < end && *cursor != '\n') {
+            uint8_t c = *cursor++;
+            if (size == HA_ENTITY_ID_SIZE - 1 ||
+                !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.')) return 0;
+            if (c == '.') {
+                if (dot || !size) return 0;
+                dot = size;
+            }
+            id[size++] = (char)c;
+        }
+        if (cursor == end || !dot || dot + 1 == size) return 0;
+        ++cursor;
+        ++loaded;
+    }
+    if (cursor != end) return 0;
+    favorite_count = loaded;
+    return 1;
+}
+
 static char fold(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c; }
 
 static int contains(const char *text, const char *pattern) {
@@ -193,7 +238,8 @@ static void render_dashboard(void) {
         card_label(x + 12, y + 10, 224, 34, 22, entity->name[0] ? entity->name : entity->id, 0, surface, 0xf1f5f9);
         unsigned control = online && active == IDLE && next == IDLE && ha_service(entity) ? ENTITY_BASE + i : 0;
         card_label(x + 12, y + 65, 135, 46, 18, entity->state, control, surface, on ? 0x22c55e : 0xf1f5f9);
-        label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "Unstar" : "Star", FAVORITE_BASE + i);
+        label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "Unstar" : "Star",
+              favorites_ready && active == IDLE && next == IDLE ? FAVORITE_BASE + i : 0);
     }
     if (first) label(16, 414, 160, 50, 18, "Previous", PREVIOUS);
     if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "Next", NEXT);
@@ -265,12 +311,16 @@ static void submit(const dawan_app_host *host) {
         .generation = host->ui.base.instance, .id = ++job_id,
         .url = "", .method = "", .header_name = "", .header_value = "", .key = ""
     };
-    if (op == HOST_INFO || op == LOAD_ENDPOINT || op == SAVE_ENDPOINT) {
-        job.kind = op == HOST_INFO ? DAWAN_HOST_INFO : op == LOAD_ENDPOINT ? DAWAN_KV_GET : DAWAN_KV_PUT;
-        if (op != HOST_INFO) job.key = endpoint_key;
+    if (op >= HOST_INFO && op <= VERIFY_FAVORITES) {
+        job.kind = op == HOST_INFO ? DAWAN_HOST_INFO :
+            op == SAVE_ENDPOINT || op == SAVE_FAVORITES ? DAWAN_KV_PUT : DAWAN_KV_GET;
+        if (op != HOST_INFO) job.key = op >= LOAD_FAVORITES ? favorites_key : endpoint_key;
         if (op == SAVE_ENDPOINT) {
             job.body = (const uint8_t *)endpoint;
             job.bytes = length(endpoint);
+        } else if (op == SAVE_FAVORITES) {
+            job.bytes = (uint32_t)encode_favorites();
+            job.body = (const uint8_t *)favorite_record;
         }
     } else {
         char *route = copy(request_url, endpoint);
@@ -291,6 +341,7 @@ static void submit(const dawan_app_host *host) {
         }
     }
     int rc = host->jobs->submit(host->ui.base.instance, &job);
+    if (op == SAVE_FAVORITES) wipe(favorite_record, sizeof(favorite_record));
     next = IDLE;
     if (rc == DAWAN_OK) {
         active = op;
@@ -303,8 +354,13 @@ static void submit(const dawan_app_host *host) {
         status("Enter Home Assistant HTTPS address and token.");
     } else if (op == HOST_INFO) {
         status("OneOS network services unavailable.");
-    } else {
+    } else if (op == SAVE_ENDPOINT) {
+        next = LOAD_FAVORITES;
         status("Connected. Address could not be saved.");
+    } else if (op == LOAD_FAVORITES) {
+        favorites_ready = 1;
+    } else {
+        status("Favorites changed for this session. Save unverified.");
     }
 }
 
@@ -322,6 +378,7 @@ static void poll(const dawan_app_host *host) {
         int environment = valid ? ha_environment(response, result.bytes) : 0;
         if (environment) {
             endpoint_key = environment == 1 ? "ha_prod_origin" : "ha_test_origin";
+            favorites_key = environment == 1 ? "ha_prod_stars" : "ha_test_stars";
             next = LOAD_ENDPOINT;
         } else status("Required OneOS services are unavailable.");
     } else if (op == LOAD_ENDPOINT) {
@@ -335,6 +392,24 @@ static void poll(const dawan_app_host *host) {
         status("Enter Home Assistant HTTPS address and token.");
     } else if (op == SAVE_ENDPOINT) {
         if (!valid) status("Connected. Address could not be saved.");
+        else report(&host->ui.base, 7920, "Home Assistant address saved locally");
+        next = LOAD_FAVORITES;
+    } else if (op == LOAD_FAVORITES) {
+        if (valid && decode_favorites(response, result.bytes))
+            report(&host->ui.base, 7921, "Favorites loaded from app storage");
+        favorites_ready = 1;
+    } else if (op == SAVE_FAVORITES) {
+        if (valid) next = VERIFY_FAVORITES;
+        else status("Favorites changed for this session. Save unverified.");
+    } else if (op == VERIFY_FAVORITES) {
+        size_t expected = encode_favorites();
+        int matched = valid && result.bytes == expected;
+        for (size_t i = 0; matched && i < expected; ++i)
+            matched = response[i] == (uint8_t)favorite_record[i];
+        wipe(favorite_record, sizeof(favorite_record));
+        control_note_until = now + 15000;
+        status(matched ? "Favorites saved." : "Favorites changed for this session. Save unverified.");
+        if (matched) report(&host->ui.base, 7922, "Favorites saved and read back");
     } else if (result.status == 401 || result.status == 403) {
         wipe(authorization, sizeof(authorization));
         page = SETUP;
@@ -391,12 +466,14 @@ static void connect_to_ha(void) {
     static const char prefix[] = "Bearer ";
     for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
     page = DASHBOARD;
-    count = first = failures = 0;
+    count = first = failures = favorite_count = 0;
     online = 0;
     live_retry_at = 0;
     control_note_until = 0;
     category = 0;
     search_editor = 0;
+    favorites_ready = favorites_only = 0;
+    wipe(favorite_ids, sizeof(favorite_ids));
     query[0] = 0;
     selected = -1;
     next = READ_LIST;
@@ -481,14 +558,17 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 selected = (int)i;
                 requested_on = same(entities[i].state, "off");
             }
-        } else if (action >= FAVORITE_BASE && action < FAVORITE_BASE + count) {
+        } else if (action >= FAVORITE_BASE && action < FAVORITE_BASE + count &&
+                   favorites_ready && active == IDLE && next == IDLE) {
             const char *id = entities[action - FAVORITE_BASE].id;
             int index = favorite_index(id);
             if (index >= 0) {
                 --favorite_count;
                 if ((unsigned)index != favorite_count) copy(favorite_ids[index], favorite_ids[favorite_count]);
             } else if (favorite_count < HA_ENTITY_LIMIT) copy(favorite_ids[favorite_count++], id);
+            else return;
             if (first >= rendered_count()) first = 0;
+            next = SAVE_FAVORITES;
         }
         dirty = 1;
     }
@@ -513,12 +593,14 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         wipe(body, sizeof(body));
         wipe(request_url, sizeof(request_url));
         wipe(query, sizeof(query));
+        wipe(favorite_ids, sizeof(favorite_ids));
+        wipe(favorite_record, sizeof(favorite_record));
         return host->retire_ui(base->instance);
     }
     if (event == DAWAN_START) {
         revision = 0; job_id = 0; page = STARTING; active = IDLE; next = HOST_INFO;
         selected = -1; online = 0; count = first = favorite_count = failures = 0;
-        edit_token = favorites_only = save_endpoint = limited = 0;
+        edit_token = favorites_only = save_endpoint = limited = favorites_ready = 0;
         settings_pending = 0;
         control_note_until = 0;
         search_editor = 0;
@@ -572,7 +654,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
                 wipe(authorization, sizeof(authorization));
                 status("Connection did not close. Reopen BigWM Smart Home.");
             } else if (result == LIVE_FALLBACK) {
-                next = IDLE;
+                if (next != SAVE_FAVORITES) next = IDLE;
                 offline("Live connection lost. Retrying over HTTPS...");
                 live_retry_at = now + 10000;
                 report(base, 7910, "Live connection lost");
