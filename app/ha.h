@@ -14,6 +14,9 @@ typedef struct {
     int8_t oscillating;
     int8_t fan_percentage;
     int16_t brightness;
+    uint16_t min_kelvin, max_kelvin, kelvin;
+    uint8_t supports_rgb;
+    int32_t rgb;
 } ha_entity;
 
 int ha_endpoint_valid(const char *endpoint);

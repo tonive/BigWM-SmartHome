@@ -14,9 +14,11 @@ enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, 
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
-              KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314 };
+              KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314,
+              LIGHT_SETTING = 315 };
 enum { VISIBLE_ROWS = 6 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
+enum light_setting { LIGHT_LEVEL, LIGHT_KELVIN, LIGHT_COLOR };
 
 static const char keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/_-";
 static const char search_keys[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
@@ -43,9 +45,13 @@ static int settings_pending, search_editor, favorites_ready;
 static int requested_scene;
 static unsigned category;
 static unsigned requested_level;
+static unsigned requested_kelvin, requested_color;
+static enum light_setting light_setting;
 static int requested_fan, requested_oscillation;
 static const unsigned brightness_presets[] = {25, 50, 75, 100};
 static const char *const brightness_labels[] = {"25%", "50%", "75%", "100%"};
+static const unsigned colors[] = {0xff0000, 0x00ff00, 0x0000ff, 0xff00ff};
+static const char *const color_labels[] = {"红色", "绿色", "蓝色", "紫色"};
 static const char *notice, *endpoint_key, *favorites_key;
 
 static void wipe(volatile void *buffer, size_t size) {
@@ -78,17 +84,38 @@ static char *copy(char *to, const char *from) {
     return to;
 }
 
-static char *percent_digits(char *out, unsigned percent) {
-    if (percent == 100) return copy(out, "100");
-    if (percent >= 10) *out++ = (char)('0' + percent / 10);
-    *out++ = (char)('0' + percent % 10);
+static char *digits(char *out, unsigned value) {
+    unsigned scale = 1;
+    while (value / scale >= 10) scale *= 10;
+    for (; scale; scale /= 10) *out++ = (char)('0' + (value / scale) % 10);
     *out = 0;
     return out;
+}
+
+static unsigned kelvin_choices(const ha_entity *entity) {
+    if (!entity->min_kelvin) return 0;
+    unsigned total = (unsigned)entity->max_kelvin - entity->min_kelvin + 1;
+    return total < 4 ? total : 4;
+}
+
+static unsigned kelvin_value(const ha_entity *entity, unsigned index, unsigned count) {
+    if (count <= 1) return entity->min_kelvin;
+    return entity->min_kelvin + ((unsigned)(entity->max_kelvin - entity->min_kelvin) * index) / (count - 1);
+}
+
+static int permits_light_color(const ha_entity *entity) {
+    return requested_kelvin ? entity->min_kelvin && requested_kelvin >= entity->min_kelvin &&
+        requested_kelvin <= entity->max_kelvin : requested_color && entity->supports_rgb;
 }
 
 static int same(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
     return *a == *b;
+}
+
+static int matches_light_color(const ha_entity *entity) {
+    return same(entity->state, "on") &&
+        (requested_kelvin ? entity->kelvin == requested_kelvin : entity->rgb == (int32_t)colors[requested_color - 1]);
 }
 
 static void status(const char *message) {
@@ -264,6 +291,7 @@ static void render_control_result(void) {
     const char *message = feedback == CONTROL_PENDING ? "正在执行并等待回读" :
         feedback == CONTROL_VERIFIED ? (requested_scene ? "HA 已更新场景触发记录" :
             requested_oscillation >= 0 ? "摇头状态已核对" :
+            requested_kelvin ? "色温已核对" : requested_color ? "颜色已核对" :
             requested_level ? (requested_fan ? "风速已核对" : "亮度已调整，回读一致") :
             requested_on ? "已开启，回读一致" : "已关闭，回读一致") :
         feedback == CONTROL_DIFFERS ? "实际状态与请求不一致" : "控制结果未确认";
@@ -294,30 +322,56 @@ static void render_dashboard(void) {
         char change[64];
         if (requested_scene) copy(change, "即将触发此场景");
         else if (requested_oscillation >= 0) copy(change, requested_oscillation ? "即将开启摇头" : "即将关闭摇头");
+        else if (requested_kelvin) copy(digits(copy(change, "即将开启并设为 "), requested_kelvin), " K");
+        else if (requested_color) copy(copy(change, "即将开启并设为 "), color_labels[requested_color - 1]);
         else if (requested_level)
-            copy(percent_digits(copy(change, requested_fan ? "风速将设为 " : "即将开启并设为 "), requested_level), "%");
+            copy(digits(copy(change, requested_fan ? "风速将设为 " : "即将开启并设为 "), requested_level), "%");
         else copy(change, requested_on ? "即将开启此设备" : "即将关闭此设备");
         card_label(124, 190, 552, 38, 22, change, 0, 0x18212b, 0xf1f5f9);
         char current[72];
         if (requested_scene) copy(current, "场景可能同时更改多个设备。");
         else copy(copy(current, "当前状态  "), entity_state_label(entity));
         int oscillation_control = requested_fan && same(entity->state, "on") && entity->oscillating >= 0;
-        card_label(124, 233, oscillation_control ? 270 : 552, 38, 18, current, 0, 0x18212b, 0x94a3b8);
+        int light_settings = entity->min_kelvin || entity->supports_rgb;
+        card_label(124, 233, oscillation_control || light_settings ? 270 : 552, 38, 18, current, 0, 0x18212b, 0x94a3b8);
         if (oscillation_control) {
             label(416, 230, 260, 44, 20, entity->oscillating ? "选择关闭摇头" : "选择开启摇头", OSCILLATION);
             if (requested_oscillation >= 0) nodes[node_count - 1].background = 0x1d3549;
         }
+        if (light_settings) {
+            const char *tab = light_setting == LIGHT_KELVIN ? "色温 · 切换选项" :
+                light_setting == LIGHT_COLOR ? "颜色 · 切换选项" : "亮度 · 切换选项";
+            label(416, 230, 260, 44, 20, tab, LIGHT_SETTING);
+        }
         unsigned fan_levels[4];
-        unsigned level_count = entity->dimmable ? 4 : ha_fan_speeds(entity, fan_levels);
+        unsigned level_count = light_setting == LIGHT_KELVIN ? kelvin_choices(entity) :
+            light_setting == LIGHT_COLOR ? (entity->supports_rgb ? 4 : 0) :
+            entity->dimmable ? 4 : ha_fan_speeds(entity, fan_levels);
         for (unsigned i = 0; i < level_count; ++i) {
-            char fan_label[6];
-            unsigned value = entity->dimmable ? brightness_presets[i] : fan_levels[i];
-            if (!entity->dimmable) copy(percent_digits(fan_label, value), "%");
-            label(124 + (int)i * 140, 283, 126, 50, 20, entity->dimmable ? brightness_labels[i] : fan_label, LEVEL_BASE + i);
-            if (value == requested_level) nodes[node_count - 1].background = 0x1d3549;
+            char value_label[12];
+            const char *option = value_label;
+            unsigned value = 0, chosen;
+            if (light_setting == LIGHT_KELVIN) {
+                value = kelvin_value(entity, i, level_count);
+                copy(digits(value_label, value), " K");
+                chosen = value == requested_kelvin;
+            } else if (light_setting == LIGHT_COLOR) {
+                option = color_labels[i];
+                chosen = i + 1 == requested_color;
+            } else {
+                value = entity->dimmable ? brightness_presets[i] : fan_levels[i];
+                if (entity->dimmable) option = brightness_labels[i];
+                else copy(digits(value_label, value), "%");
+                chosen = value == requested_level;
+            }
+            int x = 124 + (int)i * 140;
+            label(x, 283, 126, 50, 20, option, LEVEL_BASE + i);
+            if (chosen) nodes[node_count - 1].background = 0x1d3549;
+            if (light_setting == LIGHT_COLOR) panel(x + 88, 290, 28, 12, colors[i]);
         }
         label(124, 344, 264, 68, 22, "取消", CANCEL_CONTROL);
         label(412, 344, 264, 68, 22, requested_scene ? "确认触发" : requested_oscillation >= 0 ? "确认摇头" :
+              requested_kelvin ? "确认色温" : requested_color ? "确认颜色" :
               requested_level ? (requested_fan ? "确认风速" : "确认亮度") :
               requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL);
         nodes[node_count - 1].background = 0x38bdf8;
@@ -430,6 +484,8 @@ static void choose_entity(unsigned index) {
     requested_fan = same(ha_service(&entities[index]), "fan");
     requested_oscillation = -1;
     requested_level = 0;
+    requested_color = requested_kelvin = 0;
+    light_setting = LIGHT_LEVEL;
     wipe(scene_before, sizeof(scene_before));
     search_editor = 0;
 }
@@ -482,13 +538,20 @@ static void submit(const dawan_app_host *host) {
             }
             const char *service = requested_oscillation >= 0 ? "/oscillate" :
                 requested_fan && requested_level ? "/set_percentage" :
-                requested_scene || requested_on || requested_level ? "/turn_on" : "/turn_off";
+                requested_scene || requested_on || requested_level || requested_kelvin || requested_color ? "/turn_on" : "/turn_off";
             copy(copy(copy(route, "/api/services/"), domain), service);
             char *out = copy(copy(copy(body, "{\"entity_id\":\""), entities[selected].id), "\"");
             if (requested_oscillation >= 0)
                 out = copy(copy(out, ",\"oscillating\":"), requested_oscillation ? "true" : "false");
             else if (requested_level)
-                out = percent_digits(copy(out, requested_fan ? ",\"percentage\":" : ",\"brightness_pct\":"), requested_level);
+                out = digits(copy(out, requested_fan ? ",\"percentage\":" : ",\"brightness_pct\":"), requested_level);
+            else if (requested_kelvin) out = digits(copy(out, ",\"color_temp_kelvin\":"), requested_kelvin);
+            else if (requested_color) {
+                unsigned rgb = colors[requested_color - 1];
+                out = digits(copy(out, ",\"rgb_color\":["), rgb >> 16);
+                out = digits(copy(out, ","), (rgb >> 8) & 255);
+                out = copy(digits(copy(out, ","), rgb & 255), "]");
+            }
             copy(out, "}");
             job.method = "POST";
             job.body = (const uint8_t *)body;
@@ -609,18 +672,19 @@ static void poll(const dawan_app_host *host) {
             if (requested_scene) {
                 copy(scene_before, entity.state);
                 next = SET_STATE;
-            } else if (permits_fan_parameter(&entity)) {
-                int already_set = requested_oscillation >= 0 ? entity.oscillating == requested_oscillation :
+            } else if (requested_fan ? permits_fan_parameter(&entity) : permits_light_color(&entity)) {
+                int already_set = !requested_fan ? matches_light_color(&entity) :
+                    requested_oscillation >= 0 ? entity.oscillating == requested_oscillation :
                     same(entity.state, "on") && entity.fan_percentage == (int)requested_level;
                 if (already_set) {
                     selected = -1;
                     feedback = CONTROL_VERIFIED;
-                    status("已读取到所选风扇参数。");
+                    status("当前设备参数已与选择一致。");
                 } else next = SET_STATE;
             } else {
                 selected = -1;
                 feedback = CONTROL_UNKNOWN;
-                status("风扇能力已变化，未发送控制请求。");
+                status("设备能力已变化，未发送控制请求。");
             }
         } else offline("未确认当前设备状态，未发送控制请求。");
     } else if (op == SET_STATE) {
@@ -637,13 +701,16 @@ static void poll(const dawan_app_host *host) {
             memcpy(&entities[selected], &entity, sizeof(entity));
             selected = -1;
             refresh_at = now + ha_refresh_delay(0);
-            int verified = same(entity.state, requested_on || requested_level ? "on" : "off");
+            int verified = same(entity.state, requested_on || requested_level || requested_kelvin || requested_color ? "on" : "off");
             int missing_level = requested_oscillation >= 0 ? entity.oscillating < 0 :
+                requested_kelvin ? !entity.kelvin : requested_color ? entity.rgb < 0 :
                 requested_level && (requested_fan ? entity.fan_percentage : entity.brightness) < 0;
             if (requested_scene)
                 verified = ha_scene_logged(&entity) && !same(entity.state, scene_before);
             else if (requested_oscillation >= 0)
                 verified = entity.oscillating == requested_oscillation;
+            else if (requested_kelvin || requested_color)
+                verified = matches_light_color(&entity);
             else if (requested_level && requested_fan)
                 verified = same(entity.state, "on") && entity.fan_percentage == (int)requested_level;
             else if (requested_level) {
@@ -769,12 +836,25 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         else if (action >= LEVEL_BASE && action < LEVEL_BASE + 4 && selected >= 0) {
             const ha_entity *entity = &entities[selected];
             unsigned i = action - LEVEL_BASE, fan_levels[4];
-            unsigned level_count = entity->dimmable ? 4 : ha_fan_speeds(entity, fan_levels);
-            if (i < level_count) {
-                unsigned picked = entity->dimmable ? brightness_presets[i] : fan_levels[i];
-                requested_level = requested_level == picked ? 0 : picked;
-                requested_oscillation = -1;
+            if (light_setting == LIGHT_KELVIN && i < kelvin_choices(entity)) {
+                unsigned value = kelvin_value(entity, i, kelvin_choices(entity));
+                requested_kelvin = value == requested_kelvin ? 0 : value;
+            } else if (light_setting == LIGHT_COLOR && entity->supports_rgb) {
+                requested_color = requested_color == i + 1 ? 0 : i + 1;
+            } else if (light_setting == LIGHT_LEVEL) {
+                unsigned level_count = entity->dimmable ? 4 : ha_fan_speeds(entity, fan_levels);
+                if (i < level_count) {
+                    unsigned picked = entity->dimmable ? brightness_presets[i] : fan_levels[i];
+                    requested_level = requested_level == picked ? 0 : picked;
+                    requested_oscillation = -1;
+                }
             }
+        } else if (action == LIGHT_SETTING && selected >= 0) {
+            const ha_entity *entity = &entities[selected];
+            if (light_setting == LIGHT_LEVEL && entity->min_kelvin) light_setting = LIGHT_KELVIN;
+            else if (light_setting != LIGHT_COLOR && entity->supports_rgb) light_setting = LIGHT_COLOR;
+            else light_setting = LIGHT_LEVEL;
+            requested_level = requested_kelvin = requested_color = 0;
         } else if (action == OSCILLATION && selected >= 0 && requested_fan && same(entities[selected].state, "on") &&
                    entities[selected].oscillating >= 0) {
             requested_level = 0;
@@ -782,7 +862,9 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else if (action == CONFIRM_CONTROL && selected >= 0 && state_current() && active == IDLE && next == IDLE) {
             const ha_entity *entity = &entities[selected];
             int fan_parameter = requested_fan && (requested_level || requested_oscillation >= 0);
+            int light_color = requested_kelvin || requested_color;
             int valid = requested_scene || (fan_parameter ? permits_fan_parameter(entity) :
+                light_color ? permits_light_color(entity) :
                 requested_level ? entity->dimmable :
                 !same(entity->state, requested_on ? "on" : "off"));
             if (!control_allowed(entity) || !valid) {
@@ -792,7 +874,7 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
                 const ha_entity *entity = &entities[selected];
                 copy(control_target, entity->name[0] ? entity->name : entity->id);
                 feedback = CONTROL_PENDING;
-                next = requested_scene || fan_parameter ? READ_CONTROL_START : SET_STATE;
+                next = requested_scene || fan_parameter || light_color ? READ_CONTROL_START : SET_STATE;
                 status("正在发送控制请求…");
             }
         } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
@@ -848,6 +930,8 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         feedback = CONTROL_NONE;
         category = 0;
         requested_level = 0;
+        requested_color = requested_kelvin = 0;
+        light_setting = LIGHT_LEVEL;
         requested_scene = requested_fan = 0;
         requested_oscillation = -1;
         query[0] = 0;

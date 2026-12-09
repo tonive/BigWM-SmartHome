@@ -208,23 +208,50 @@ unsigned ha_fan_speeds(const ha_entity *entity, unsigned levels[4]) {
     return slots;
 }
 
-static int can_dim(span modes) {
-    static const char *const supported_modes[] = {
+enum { LIGHT_BRIGHTNESS = 1, LIGHT_TEMPERATURE = 2, LIGHT_RGB = 4 };
+
+static unsigned light_modes(span modes) {
+    static const char *const names[] = {
         "\"brightness\"", "\"color_temp\"", "\"hs\"", "\"rgb\"", "\"rgbw\"", "\"rgbww\"", "\"xy\"", "\"white\""
     };
+    static const unsigned capabilities[] = {
+        LIGHT_BRIGHTNESS, LIGHT_BRIGHTNESS | LIGHT_TEMPERATURE,
+        LIGHT_BRIGHTNESS | LIGHT_RGB, LIGHT_BRIGHTNESS | LIGHT_RGB,
+        LIGHT_BRIGHTNESS | LIGHT_RGB, LIGHT_BRIGHTNESS | LIGHT_RGB,
+        LIGHT_BRIGHTNESS | LIGHT_RGB, LIGHT_BRIGHTNESS
+    };
+    unsigned mask = 0;
     skip(&modes);
     if (modes.at == modes.end || *modes.at++ != '[') return 0;
     skip(&modes);
     while (modes.at < modes.end && *modes.at == '"') {
         const uint8_t *start = modes.at;
         if (!string(&modes)) return 0;
-        for (unsigned i = 0; i < sizeof(supported_modes) / sizeof(supported_modes[0]); ++i)
-            if (equals((span){start, modes.at}, supported_modes[i])) return 1;
+        for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+            if (equals((span){start, modes.at}, names[i])) mask |= capabilities[i];
         skip(&modes);
         if (modes.at == modes.end || *modes.at++ != ',') break;
         skip(&modes);
     }
-    return 0;
+    return mask;
+}
+
+static int32_t read_rgb(span array) {
+    skip(&array);
+    if (array.at == array.end || *array.at++ != '[') return -1;
+    int32_t rgb = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        skip(&array);
+        const uint8_t *start = array.at;
+        while (array.at < array.end && digit((char)*array.at)) ++array.at;
+        int component = read_unsigned((span){start, array.at}, 255);
+        if (component < 0) return -1;
+        rgb = (rgb << 8) | component;
+        skip(&array);
+        if (array.at == array.end || *array.at++ != (i == 2 ? ']' : ',')) return -1;
+    }
+    skip(&array);
+    return array.at == array.end ? rgb : -1;
 }
 
 int ha_state_string(const uint8_t *json, size_t size, char *out, size_t capacity) {
@@ -238,8 +265,22 @@ static int entity_from(span object, ha_entity *entity) {
     for (const char *c = entity->id; *c; ++c)
         if (!(*c >= 'a' && *c <= 'z') && !digit(*c) && *c != '.' && *c != '_') return 0;
     span attributes = member(object, "attributes");
-    entity->dimmable = prefix(entity->id, "light.") && can_dim(member(attributes, "supported_color_modes"));
+    unsigned lighting = prefix(entity->id, "light.") ? light_modes(member(attributes, "supported_color_modes")) : 0;
+    entity->dimmable = (lighting & LIGHT_BRIGHTNESS) != 0;
     entity->brightness = entity->dimmable ? read_unsigned(member(attributes, "brightness"), 255) : -1;
+    entity->min_kelvin = entity->max_kelvin = entity->kelvin = 0;
+    if (lighting & LIGHT_TEMPERATURE) {
+        int min = read_unsigned(member(attributes, "min_color_temp_kelvin"), 65535);
+        int max = read_unsigned(member(attributes, "max_color_temp_kelvin"), 65535);
+        int current = read_unsigned(member(attributes, "color_temp_kelvin"), 65535);
+        if (min > 0 && max >= min) {
+            entity->min_kelvin = (uint16_t)min;
+            entity->max_kelvin = (uint16_t)max;
+        }
+        if (current > 0) entity->kelvin = (uint16_t)current;
+    }
+    entity->supports_rgb = (lighting & LIGHT_RGB) != 0;
+    entity->rgb = entity->supports_rgb ? read_rgb(member(attributes, "rgb_color")) : -1;
     entity->fan_speed_count = 0;
     entity->fan_percentage = -1;
     entity->oscillating = -1;
