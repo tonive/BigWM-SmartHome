@@ -167,16 +167,45 @@ static int supported(const char *id) {
            prefix(id, "scene.");
 }
 
-static int read_brightness(span number) {
+static int read_unsigned(span number, unsigned limit) {
     unsigned value = 0;
     if (number.at == number.end) return -1;
     while (number.at < number.end) {
         uint8_t c = *number.at++;
         if (!digit((char)c)) return -1;
         value = 10 * value + (unsigned)(c - '0');
-        if (value > 255) return -1;
+        if (value > limit) return -1;
     }
     return (int)value;
+}
+
+static unsigned fan_speed_count(span step) {
+    const uint8_t *at = step.at;
+    while (step.at < step.end && digit((char)*step.at)) ++step.at;
+    int whole = read_unsigned((span){at, step.at}, 100);
+    if (whole < 0) return 0;
+    unsigned scaled = (unsigned)whole * 100;
+    if (step.at < step.end) {
+        if (*step.at++ != '.' || step.at == step.end) return 0;
+        unsigned decimal = 10;
+        while (step.at < step.end) {
+            if (!digit((char)*step.at)) return 0;
+            scaled += (unsigned)(*step.at++ - '0') * decimal;
+            decimal /= 10;
+        }
+    }
+    if (scaled < 100 || scaled > 10000) return 0;
+    return (10000 + scaled / 2) / scaled;
+}
+
+unsigned ha_fan_speeds(const ha_entity *entity, unsigned levels[4]) {
+    unsigned speeds = entity->fan_speed_count;
+    unsigned slots = speeds < 4 ? speeds : 4;
+    for (unsigned i = 0; i < slots; ++i) {
+        unsigned step = ((i + 1) * speeds + slots / 2) / slots;
+        levels[i] = (step * 100) / speeds;
+    }
+    return slots;
 }
 
 static int can_dim(span modes) {
@@ -210,7 +239,23 @@ static int entity_from(span object, ha_entity *entity) {
         if (!(*c >= 'a' && *c <= 'z') && !digit(*c) && *c != '.' && *c != '_') return 0;
     span attributes = member(object, "attributes");
     entity->dimmable = prefix(entity->id, "light.") && can_dim(member(attributes, "supported_color_modes"));
-    entity->brightness = entity->dimmable ? read_brightness(member(attributes, "brightness")) : -1;
+    entity->brightness = entity->dimmable ? read_unsigned(member(attributes, "brightness"), 255) : -1;
+    entity->fan_speed_count = 0;
+    entity->fan_percentage = -1;
+    entity->oscillating = -1;
+    if (prefix(entity->id, "fan.")) {
+        int features = read_unsigned(member(attributes, "supported_features"), 65535);
+        if (features >= 0 && (features & 1)) {
+            unsigned speeds = fan_speed_count(member(attributes, "percentage_step"));
+            entity->fan_speed_count = speeds ? speeds : 1;
+            entity->fan_percentage = read_unsigned(member(attributes, "percentage"), 100);
+        }
+        if (features >= 0 && (features & 2)) {
+            span oscillating = member(attributes, "oscillating");
+            if (equals(oscillating, "true")) entity->oscillating = 1;
+            else if (equals(oscillating, "false")) entity->oscillating = 0;
+        }
+    }
     if (!text(member(attributes, "friendly_name"), entity->name, sizeof(entity->name), 0))
         entity->name[0] = 0;
     return 1;

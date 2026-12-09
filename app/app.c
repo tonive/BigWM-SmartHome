@@ -10,11 +10,11 @@ static const dawan_module_info module = {
 
 enum page { STARTING, SETUP, PAIRING, DASHBOARD };
 enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, SAVE_FAVORITES,
-                 VERIFY_FAVORITES, READ_LIST, READ_SCENE_START, SET_STATE, VERIFY_STATE };
+                 VERIFY_FAVORITES, READ_LIST, READ_CONTROL_START, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
-              KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, BRIGHTNESS_BASE = 310 };
+              KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314 };
 enum { VISIBLE_ROWS = 6 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
 
@@ -43,6 +43,7 @@ static int settings_pending, search_editor, favorites_ready;
 static int requested_scene;
 static unsigned category;
 static unsigned requested_level;
+static int requested_fan, requested_oscillation;
 static const unsigned brightness_presets[] = {25, 50, 75, 100};
 static const char *const brightness_labels[] = {"25%", "50%", "75%", "100%"};
 static const char *notice, *endpoint_key, *favorites_key;
@@ -79,7 +80,7 @@ static char *copy(char *to, const char *from) {
 
 static char *percent_digits(char *out, unsigned percent) {
     if (percent == 100) return copy(out, "100");
-    *out++ = (char)('0' + percent / 10);
+    if (percent >= 10) *out++ = (char)('0' + percent / 10);
     *out++ = (char)('0' + percent % 10);
     *out = 0;
     return out;
@@ -261,7 +262,9 @@ static void render_search(void) {
 static void render_control_result(void) {
     const uint32_t surface = 0x18212b;
     const char *message = feedback == CONTROL_PENDING ? "正在执行并等待回读" :
-        feedback == CONTROL_VERIFIED ? (requested_scene ? "HA 已更新场景触发记录" : requested_level ? "亮度已调整，回读一致" :
+        feedback == CONTROL_VERIFIED ? (requested_scene ? "HA 已更新场景触发记录" :
+            requested_oscillation >= 0 ? "摇头状态已核对" :
+            requested_level ? (requested_fan ? "风速已核对" : "亮度已调整，回读一致") :
             requested_on ? "已开启，回读一致" : "已关闭，回读一致") :
         feedback == CONTROL_DIFFERS ? "实际状态与请求不一致" : "控制结果未确认";
     uint32_t color = feedback == CONTROL_PENDING ? 0xf59e0b :
@@ -290,21 +293,32 @@ static void render_dashboard(void) {
         card_label(124, 128, 552, 44, 30, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
         char change[64];
         if (requested_scene) copy(change, "即将触发此场景");
-        else if (requested_level) copy(percent_digits(copy(change, "即将开启并设为 "), requested_level), "%");
+        else if (requested_oscillation >= 0) copy(change, requested_oscillation ? "即将开启摇头" : "即将关闭摇头");
+        else if (requested_level)
+            copy(percent_digits(copy(change, requested_fan ? "风速将设为 " : "即将开启并设为 "), requested_level), "%");
         else copy(change, requested_on ? "即将开启此设备" : "即将关闭此设备");
         card_label(124, 190, 552, 38, 22, change, 0, 0x18212b, 0xf1f5f9);
         char current[72];
         if (requested_scene) copy(current, "场景可能同时更改多个设备。");
         else copy(copy(current, "当前状态  "), entity_state_label(entity));
-        card_label(124, 233, 552, 38, 18, current, 0, 0x18212b, 0x94a3b8);
-        if (entity->dimmable) {
-            for (unsigned i = 0; i < sizeof(brightness_presets) / sizeof(brightness_presets[0]); ++i) {
-                label(124 + (int)i * 140, 283, 126, 50, 20, brightness_labels[i], BRIGHTNESS_BASE + i);
-                if (brightness_presets[i] == requested_level) nodes[node_count - 1].background = 0x1d3549;
-            }
+        int oscillation_control = requested_fan && same(entity->state, "on") && entity->oscillating >= 0;
+        card_label(124, 233, oscillation_control ? 270 : 552, 38, 18, current, 0, 0x18212b, 0x94a3b8);
+        if (oscillation_control) {
+            label(416, 230, 260, 44, 20, entity->oscillating ? "选择关闭摇头" : "选择开启摇头", OSCILLATION);
+            if (requested_oscillation >= 0) nodes[node_count - 1].background = 0x1d3549;
+        }
+        unsigned fan_levels[4];
+        unsigned level_count = entity->dimmable ? 4 : ha_fan_speeds(entity, fan_levels);
+        for (unsigned i = 0; i < level_count; ++i) {
+            char fan_label[6];
+            unsigned value = entity->dimmable ? brightness_presets[i] : fan_levels[i];
+            if (!entity->dimmable) copy(percent_digits(fan_label, value), "%");
+            label(124 + (int)i * 140, 283, 126, 50, 20, entity->dimmable ? brightness_labels[i] : fan_label, LEVEL_BASE + i);
+            if (value == requested_level) nodes[node_count - 1].background = 0x1d3549;
         }
         label(124, 344, 264, 68, 22, "取消", CANCEL_CONTROL);
-        label(412, 344, 264, 68, 22, requested_scene ? "确认触发" : requested_level ? "确认亮度" :
+        label(412, 344, 264, 68, 22, requested_scene ? "确认触发" : requested_oscillation >= 0 ? "确认摇头" :
+              requested_level ? (requested_fan ? "确认风速" : "确认亮度") :
               requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL);
         nodes[node_count - 1].background = 0x38bdf8;
         nodes[node_count - 1].foreground = 0x0f141a;
@@ -399,11 +413,22 @@ static int control_allowed(const ha_entity *entity) {
         (favorites_only && favorites_ready && favorite_index(entity->id) >= 0));
 }
 
+static int permits_fan_parameter(const ha_entity *entity) {
+    if (requested_oscillation >= 0)
+        return same(entity->state, "on") && entity->oscillating >= 0;
+    unsigned levels[4];
+    unsigned count = ha_fan_speeds(entity, levels);
+    for (unsigned i = 0; i < count; ++i) if (levels[i] == requested_level) return 1;
+    return 0;
+}
+
 static void choose_entity(unsigned index) {
     if (index >= count || active != IDLE || next != IDLE || !state_current() || !control_allowed(&entities[index])) return;
     selected = (int)index;
     requested_on = same(entities[index].state, "off");
     requested_scene = ha_is_scene(&entities[index]);
+    requested_fan = same(ha_service(&entities[index]), "fan");
+    requested_oscillation = -1;
     requested_level = 0;
     wipe(scene_before, sizeof(scene_before));
     search_editor = 0;
@@ -445,7 +470,7 @@ static void submit(const dawan_app_host *host) {
         job.header_name = "Authorization";
         job.header_value = authorization;
         if (op == READ_LIST) copy(route, "/api/states");
-        if (op == READ_SCENE_START || op == VERIFY_STATE) copy(copy(route, "/api/states/"), entities[selected].id);
+        if (op == READ_CONTROL_START || op == VERIFY_STATE) copy(copy(route, "/api/states/"), entities[selected].id);
         if (op == SET_STATE) {
             const char *domain = ha_service(&entities[selected]);
             if (!domain || !control_allowed(&entities[selected])) {
@@ -455,9 +480,15 @@ static void submit(const dawan_app_host *host) {
                 status("此设备当前无法控制。");
                 return;
             }
-            copy(copy(copy(route, "/api/services/"), domain), requested_scene || requested_on || requested_level ? "/turn_on" : "/turn_off");
+            const char *service = requested_oscillation >= 0 ? "/oscillate" :
+                requested_fan && requested_level ? "/set_percentage" :
+                requested_scene || requested_on || requested_level ? "/turn_on" : "/turn_off";
+            copy(copy(copy(route, "/api/services/"), domain), service);
             char *out = copy(copy(copy(body, "{\"entity_id\":\""), entities[selected].id), "\"");
-            if (requested_level) out = percent_digits(copy(out, ",\"brightness_pct\":"), requested_level);
+            if (requested_oscillation >= 0)
+                out = copy(copy(out, ",\"oscillating\":"), requested_oscillation ? "true" : "false");
+            else if (requested_level)
+                out = percent_digits(copy(out, requested_fan ? ",\"percentage\":" : ",\"brightness_pct\":"), requested_level);
             copy(out, "}");
             job.method = "POST";
             job.body = (const uint8_t *)body;
@@ -470,7 +501,7 @@ static void submit(const dawan_app_host *host) {
     if (rc == DAWAN_OK) {
         active = op;
         dirty = 1;
-    } else if (op == READ_LIST || op == READ_SCENE_START || op == SET_STATE || op == VERIFY_STATE) {
+    } else if (op == READ_LIST || op == READ_CONTROL_START || op == SET_STATE || op == VERIFY_STATE) {
         offline(op == SET_STATE ? "Control was not submitted. Refreshing connection." :
                 "Request unavailable. Waiting to refresh.");
     } else if (op == LOAD_ENDPOINT) {
@@ -570,14 +601,28 @@ static void poll(const dawan_app_host *host) {
             offline(result.bytes >= sizeof(response) ? "HA reply exceeds 64 KiB. Controls paused." :
                     "Entity read failed. Controls paused.");
         }
-    } else if (op == READ_SCENE_START) {
-        ha_entity scene;
-        if (valid && result.status == 200 && ha_read_entity(response, result.bytes, &scene) &&
-            same(scene.id, entities[selected].id) && control_allowed(&scene)) {
-            copy(scene_before, scene.state);
-            memcpy(&entities[selected], &scene, sizeof(scene));
-            next = SET_STATE;
-        } else offline("未确认场景当前状态，未发送触发请求。");
+    } else if (op == READ_CONTROL_START) {
+        ha_entity entity;
+        if (valid && result.status == 200 && ha_read_entity(response, result.bytes, &entity) &&
+            same(entity.id, entities[selected].id) && control_allowed(&entity)) {
+            memcpy(&entities[selected], &entity, sizeof(entity));
+            if (requested_scene) {
+                copy(scene_before, entity.state);
+                next = SET_STATE;
+            } else if (permits_fan_parameter(&entity)) {
+                int already_set = requested_oscillation >= 0 ? entity.oscillating == requested_oscillation :
+                    same(entity.state, "on") && entity.fan_percentage == (int)requested_level;
+                if (already_set) {
+                    selected = -1;
+                    feedback = CONTROL_VERIFIED;
+                    status("已读取到所选风扇参数。");
+                } else next = SET_STATE;
+            } else {
+                selected = -1;
+                feedback = CONTROL_UNKNOWN;
+                status("风扇能力已变化，未发送控制请求。");
+            }
+        } else offline("未确认当前设备状态，未发送控制请求。");
     } else if (op == SET_STATE) {
         if (valid && result.status == 200) next = VERIFY_STATE;
         else {
@@ -593,9 +638,14 @@ static void poll(const dawan_app_host *host) {
             selected = -1;
             refresh_at = now + ha_refresh_delay(0);
             int verified = same(entity.state, requested_on || requested_level ? "on" : "off");
-            int missing_level = requested_level && entity.brightness < 0;
+            int missing_level = requested_oscillation >= 0 ? entity.oscillating < 0 :
+                requested_level && (requested_fan ? entity.fan_percentage : entity.brightness) < 0;
             if (requested_scene)
                 verified = ha_scene_logged(&entity) && !same(entity.state, scene_before);
+            else if (requested_oscillation >= 0)
+                verified = entity.oscillating == requested_oscillation;
+            else if (requested_level && requested_fan)
+                verified = same(entity.state, "on") && entity.fan_percentage == (int)requested_level;
             else if (requested_level) {
                 int expected = (int)((requested_level * 255 + 50) / 100);
                 verified = verified && entity.brightness >= expected - 1 && entity.brightness <= expected + 1;
@@ -604,7 +654,7 @@ static void poll(const dawan_app_host *host) {
                 verified ? CONTROL_VERIFIED : CONTROL_DIFFERS;
             control_note_until = now + 20000;
             status(requested_scene ? (verified ? "已核对 HA 场景触发记录。" : "未读到新的场景触发记录。") :
-                   missing_level ? "Home Assistant 未返回亮度。" :
+                   missing_level ? "Home Assistant 未返回所请求的设备参数。" :
                    verified ? "控制状态已核对。" : "Home Assistant 回读状态与请求不一致。");
             report(&host->ui.base, verified ? 7901 : 7902, verified ? "Control state verified" : "Control state differed");
         } else {
@@ -666,8 +716,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else edit_field(field, capacity, action);
         dirty = 1;
     } else if (page == DASHBOARD) {
-        if ((active >= READ_SCENE_START && active <= VERIFY_STATE) ||
-            (next >= READ_SCENE_START && next <= VERIFY_STATE)) return;
+        if ((active >= READ_CONTROL_START && active <= VERIFY_STATE) ||
+            (next >= READ_CONTROL_START && next <= VERIFY_STATE)) return;
         if (feedback != CONTROL_NONE) {
             if (action == DISMISS_RESULT && feedback != CONTROL_PENDING) {
                 feedback = CONTROL_NONE;
@@ -716,21 +766,33 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
         else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
-        else if (action >= BRIGHTNESS_BASE && action < BRIGHTNESS_BASE + sizeof(brightness_presets) / sizeof(brightness_presets[0]) &&
-                 selected >= 0 && entities[selected].dimmable) {
-            unsigned picked = brightness_presets[action - BRIGHTNESS_BASE];
-            requested_level = requested_level == picked ? 0 : picked;
+        else if (action >= LEVEL_BASE && action < LEVEL_BASE + 4 && selected >= 0) {
+            const ha_entity *entity = &entities[selected];
+            unsigned i = action - LEVEL_BASE, fan_levels[4];
+            unsigned level_count = entity->dimmable ? 4 : ha_fan_speeds(entity, fan_levels);
+            if (i < level_count) {
+                unsigned picked = entity->dimmable ? brightness_presets[i] : fan_levels[i];
+                requested_level = requested_level == picked ? 0 : picked;
+                requested_oscillation = -1;
+            }
+        } else if (action == OSCILLATION && selected >= 0 && requested_fan && same(entities[selected].state, "on") &&
+                   entities[selected].oscillating >= 0) {
+            requested_level = 0;
+            requested_oscillation = requested_oscillation >= 0 ? -1 : !entities[selected].oscillating;
         } else if (action == CONFIRM_CONTROL && selected >= 0 && state_current() && active == IDLE && next == IDLE) {
-            if (!control_allowed(&entities[selected]) ||
-                (!requested_scene && (requested_level ? !entities[selected].dimmable :
-                 same(entities[selected].state, requested_on ? "on" : "off")))) {
+            const ha_entity *entity = &entities[selected];
+            int fan_parameter = requested_fan && (requested_level || requested_oscillation >= 0);
+            int valid = requested_scene || (fan_parameter ? permits_fan_parameter(entity) :
+                requested_level ? entity->dimmable :
+                !same(entity->state, requested_on ? "on" : "off"));
+            if (!control_allowed(entity) || !valid) {
                 selected = -1;
                 status("State changed. Select the entity again.");
             } else {
                 const ha_entity *entity = &entities[selected];
                 copy(control_target, entity->name[0] ? entity->name : entity->id);
                 feedback = CONTROL_PENDING;
-                next = requested_scene ? READ_SCENE_START : SET_STATE;
+                next = requested_scene || fan_parameter ? READ_CONTROL_START : SET_STATE;
                 status("正在发送控制请求…");
             }
         } else if (action >= ENTITY_BASE && action < ENTITY_BASE + count && state_current() && next == IDLE && active == IDLE) {
@@ -786,7 +848,8 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         feedback = CONTROL_NONE;
         category = 0;
         requested_level = 0;
-        requested_scene = 0;
+        requested_scene = requested_fan = 0;
+        requested_oscillation = -1;
         query[0] = 0;
         wipe(endpoint, sizeof(endpoint));
         wipe(authorization, sizeof(authorization));

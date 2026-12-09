@@ -10,6 +10,9 @@ typedef struct {
     char name[82];
     char state[35];
     uint8_t dimmable;
+    uint8_t fan_speed_count;
+    int8_t oscillating;
+    int8_t fan_percentage;
     int16_t brightness;
 } ha_entity;
 
@@ -22,6 +25,7 @@ int ha_read_entity(const uint8_t *json, size_t size, ha_entity *entity);
 int ha_state_string(const uint8_t *json, size_t size, char *out, size_t capacity);
 int ha_is_scene(const ha_entity *entity);
 int ha_scene_logged(const ha_entity *entity);
+unsigned ha_fan_speeds(const ha_entity *entity, unsigned levels[4]);
 const char *ha_service(const ha_entity *entity);
 uint32_t ha_refresh_delay(unsigned failures);
 
