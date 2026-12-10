@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 #include "ha.h"
 
@@ -48,5 +49,26 @@ int main(void) {
     assert(!read_entity("{\"entity_id\":\"lock.fixture\",\"state\":\"locked\"}", &entity));
     assert(!read_entity("{\"entity_id\":\"cover.fixture\",\"state\":\"closed\","
                         "\"attributes\":{\"device_class\":\"garage\"}}", &entity));
+
+    static ha_entity catalog[HA_ENTITY_LIMIT];
+    unsigned count = 1;
+    int limited = 1;
+    assert(ha_read_entities((const uint8_t *)"[]", 2, catalog, &count, &limited));
+    assert(count == 0 && !limited);
+    assert(read_entity("{\"entity_id\":\"switch.fixture\",\"state\":\"unavailable\"}", &entity));
+    assert(!ha_service(&entity));
+
+    char list[8192] = "[";
+    size_t used = 1;
+    for (unsigned i = 0; i <= HA_ENTITY_LIMIT; ++i) {
+        int written = snprintf(list + used, sizeof(list) - used,
+                               "%s{\"entity_id\":\"sensor.fixture_%u\",\"state\":\"24\"}", i ? "," : "", i);
+        assert(written > 0 && (size_t)written < sizeof(list) - used);
+        used += (size_t)written;
+    }
+    list[used++] = ']';
+    assert(ha_read_entities((const uint8_t *)list, used, catalog, &count, &limited));
+    assert(count == HA_ENTITY_LIMIT && limited);
+    assert(!ha_read_entities((const uint8_t *)list, used - 1, catalog, &count, &limited));
     return 0;
 }
