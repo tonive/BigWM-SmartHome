@@ -8,11 +8,16 @@ static const char *get_body;
 static const char *method;
 static const char *route;
 static const char *payload;
+static unsigned request_kind = DAWAN_HTTP;
 
 static int32_t accept_request(uint64_t instance, const dawan_job *request) {
-    assert(request->kind == DAWAN_HTTP && request->generation == instance);
-    assert(!strcmp(request->method, method));
-    assert(!strcmp(request->url, route));
+    assert(request->kind == request_kind && request->generation == instance);
+    if (request_kind == DAWAN_HTTP) {
+        assert(!strcmp(request->method, method));
+        assert(!strcmp(request->url, route));
+    } else {
+        assert(!strcmp(request->key, "ha_test_stars"));
+    }
     if (payload) {
         assert(request->bytes == strlen(payload));
         assert(!memcmp(request->body, payload, request->bytes));
@@ -617,5 +622,63 @@ int main(void) {
     poll(host);
     assert(page == SETUP && !online && !authorization[7] && next == IDLE);
     assert(submissions == before + 1);
+
+    copy(endpoint, "https://home.example.test:8123");
+    copy(authorization, "Bearer synthetic.value.here");
+    page = DASHBOARD;
+    http_session = save_endpoint = 0;
+    home_options = favorites_ready = online = 1;
+    favorites_key = "ha_test_stars";
+    get_status = 200;
+    const char *const snapshots[] = {
+        "BWS2\nhttps://home.example.test:8123\n10\n",
+        "BWS2\nhttps://home.example.test:8123\n20\n",
+        "BWS2\nhttps://home.example.test:8123\n00\n"
+    };
+    for (unsigned i = 0; i < sizeof(snapshots) / sizeof(*snapshots); ++i) {
+        handle(&stream, REFRESH_INTERVAL);
+        assert(next == SAVE_FAVORITES && refresh_at == now + refresh_ms[(i + 1) % 3]);
+        handle(&stream, REFRESH_INTERVAL);
+        assert(refresh_preference == (i + 1) % 3);
+        request_kind = DAWAN_KV_PUT;
+        payload = snapshots[i];
+        submit(host);
+        get_body = "";
+        poll(host);
+        assert(next == VERIFY_FAVORITES);
+        request_kind = DAWAN_KV_GET;
+        payload = NULL;
+        submit(host);
+        get_body = snapshots[i];
+        poll(host);
+        assert(next == IDLE && !strcmp(notice, "首页设置已保存。"));
+    }
+
+    handle(&stream, DETAIL_BACK);
+    request_kind = DAWAN_HTTP;
+    const char relay[] = "{\"entity_id\":\"input_boolean.fixture\",\"state\":\"off\"}";
+    assert(ha_read_entity((const uint8_t *)relay, sizeof(relay) - 1, &entities[0]));
+    count = 1;
+    before = submissions;
+    handle(&stream, ENTITY_BASE);
+    handle(&stream, CONFIRM_CONTROL);
+    assert(next == SET_STATE);
+    route = "https://home.example.test:8123/api/services/input_boolean/turn_on";
+    method = "POST";
+    payload = "{\"entity_id\":\"input_boolean.fixture\"}";
+    submit(host);
+    get_status = 504;
+    get_body = "";
+    poll(host);
+    assert(!online && selected == -1 && feedback == CONTROL_UNKNOWN && next == READ_LIST);
+    route = "https://home.example.test:8123/api/states";
+    method = "GET";
+    payload = NULL;
+    submit(host);
+    get_status = 200;
+    get_body = "[{\"entity_id\":\"input_boolean.fixture\",\"state\":\"on\"}]";
+    poll(host);
+    assert(online && next == IDLE && feedback == CONTROL_UNKNOWN && submissions == before + 2);
+    assert(!strcmp(entities[0].state, "on"));
     return 0;
 }
