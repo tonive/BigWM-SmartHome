@@ -35,7 +35,9 @@ int main(void) {
     live_reset_rooms(2);
     registry_received = 2;
     feed("{\"id\":2,\"type\":\"result\",\"success\":true,\"result\":{\"entities\":["
-         "{\"ei\":\"switch.fixture\",\"ai\":\"living\",\"di\":\"dev\"},{\"ei\":\"sensor.fixture\",\"di\":\"dev\"}]}}", entities);
+         "{\"ei\":\"switch.fixture\",\"pl\":\"xiaomi_home\",\"ai\":\"living\",\"di\":\"dev\"},{\"ei\":\"sensor.fixture\",\"di\":\"dev\"}]}}", entities);
+    assert(live_sources_ready() && !strcmp(live_xiaomi_source(0), "Xiaomi Home"));
+    assert(!live_xiaomi_source(1)[0]);
     assert(registry_command == 3 && !registry_received);
     registry_received = 3;
     feed("{\"id\":3,\"type\":\"result\",\"success\":true,\"result\":[{\"id\":\"dev\",\"area_id\":\"office\"}]}", entities);
@@ -49,6 +51,7 @@ int main(void) {
     live_reset_rooms(2);
     registry_received = 2;
     feed("{\"id\":2,\"type\":\"result\",\"success\":false,\"error\":{\"code\":\"unauthorized\"}}", entities);
+    assert(!live_sources_ready() && !live_xiaomi_source(0)[0]);
     assert(registry_command == 3 && !live_room(0)[0] && live_ready());
     feed("{\"id\":1,\"type\":\"event\",\"event\":{\"r\":[\"switch.fixture\"]}}", entities);
     assert(retire_error);

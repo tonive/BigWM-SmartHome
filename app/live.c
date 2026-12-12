@@ -10,6 +10,15 @@ static uint8_t incoming[65536], chunk[4096], transmit[HA_ENTITY_LIMIT * (HA_ENTI
 static char expected_accept[29];
 static struct { char key[48], name[64]; } areas[HA_ENTITY_LIMIT];
 static unsigned area_count;
+static unsigned char source[HA_ENTITY_LIMIT];
+static int sources_ready;
+
+int live_sources_ready(void) { return sources_ready; }
+
+const char *live_xiaomi_source(unsigned entity) {
+    static const char *const names[] = {"", "Xiaomi Home", "Xiaomi Miot", "Xiaomi Miio"};
+    return names[source[entity]];
+}
 static unsigned registry_command, registry_received;
 static char entity_area[HA_ENTITY_LIMIT][48], entity_device[HA_ENTITY_LIMIT][48];
 static char room_name[HA_ENTITY_LIMIT][64];
@@ -18,6 +27,8 @@ static char room_name[HA_ENTITY_LIMIT][64];
 
 void live_reset_rooms(unsigned entities) {
     area_count = 0;
+    sources_ready = 0;
+    wipe(source, sizeof(source));
     wipe(entity_area, sizeof(entity_area));
     wipe(entity_device, sizeof(entity_device));
     wipe(room_name, sizeof(room_name));
@@ -64,6 +75,7 @@ static int registry_key(struct json_span item, const char *key, char *out, unsig
 static void read_registry(unsigned command, struct json_span result, const ha_entity *entities, unsigned count) {
     struct json_span array = command == 2 ? member(result, "entities") : result;
     if (!array.length || array.bytes[0] != '[') return;
+    if (command == 2) sources_ready = updated = 1;
     ++array.bytes;
     --array.length;
     for (struct json_span item = next_item(&array); item.length; item = next_item(&array)) {
@@ -79,6 +91,10 @@ static void read_registry(unsigned command, struct json_span result, const ha_en
             const char *match = command == 2 ? entities[i].id : command == 3 ? entity_device[i] : entity_area[i];
             if (!equal((const uint8_t *)match, length(match), key, 0)) continue;
             if (command == 2) {
+                struct json_span platform = member(item, "pl");
+                source[i] = is(platform, "\"xiaomi_home\"") ? 1 :
+                            is(platform, "\"xiaomi_miot\"") ? 2 :
+                            is(platform, "\"xiaomi_miio\"") ? 3 : 0;
                 registry_key(item, "ai", entity_area[i], sizeof(entity_area[i]));
                 registry_key(item, "di", entity_device[i], sizeof(entity_device[i]));
             } else if (command == 3 && !entity_area[i][0]) {

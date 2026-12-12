@@ -23,7 +23,7 @@ enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS
               HUMIDITY_DOWN, HUMIDITY_UP, HUMIDITY_POWER, VACUUM_BASE = 380,
               HOME_OPTIONS = 390, SHOW_ENVIRONMENT, SHOW_HIDDEN, REFRESH_INTERVAL, DEFAULT_HOME, NEXT_ROOM,
               DETAIL_BACK, DETAIL_HIDE, DETAIL_UP, DETAIL_DOWN, CLEAR_TOKEN, FORGET_PROFILE, CONFIRM_FORGET,
-              CONFIRM_HTTP, RETURN_HOME, CHANGE_CONNECTION, ROOM_PREV, ROOM_NEXT, ROOM_UNKNOWN, DETAIL_BASE = 420, ROOM_BASE = 500 };
+              CONFIRM_HTTP, RETURN_HOME, CHANGE_CONNECTION, ROOM_PREV, ROOM_NEXT, ROOM_UNKNOWN, DETAIL_BASE = 420, ROOM_BASE = 500, XIAOMI = 570, TYPE_MENU, TYPE_BACK, TYPE_BASE = 580 };
 enum { VISIBLE_ROWS = 6 };
 enum { CLIMATE_FAN_PAGE_SIZE = 4 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
@@ -58,6 +58,7 @@ static int show_hidden, show_environment, home_options, home_favorites, detail =
 static int http_confirm, http_session;
 static char room_filter[64];
 static unsigned room_first;
+static int xiaomi_only, type_menu;
 static int room_browser, unknown_room, connection_prompt;
 static uint64_t latest_sync;
 static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on, frame_ready;
@@ -247,11 +248,10 @@ static dawan_ui_node *button(int x, int y, int width, int height, int size, cons
     caption->align = 1;
     caption->background = box->background;
     caption->foreground = box->foreground;
-    if (action == EDIT_ENDPOINT || action == EDIT_TOKEN || (action >= DETAIL_BASE && action < DETAIL_BASE + count)) {
+    if (action == EDIT_ENDPOINT || action == EDIT_TOKEN) {
         caption->x += 27;
         caption->width -= 27;
-        const char *asset = action == EDIT_ENDPOINT ? ICON_SERVER : action == EDIT_TOKEN ? ICON_KEY :
-                            entity_icon(&entities[action - DETAIL_BASE]);
+        const char *asset = action == EDIT_ENDPOINT ? ICON_SERVER : ICON_KEY;
         draw_icon(x + 7, y + (height - 24) / 2, asset, box->background);
     }
     return box;
@@ -388,6 +388,7 @@ static int contains(const char *text, const char *pattern) {
 
 static int matches_filters(const ha_entity *entity) {
     if ((hidden_index(entity->id) >= 0) != show_hidden) return 0;
+    if (xiaomi_only && !live_xiaomi_source((unsigned)(entity - entities))[0]) return 0;
     const char *area = live_area_id((unsigned)(entity - entities));
     if ((unknown_room && area[0]) || (room_filter[0] && !same(room_filter, area))) return 0;
     if (show_environment) {
@@ -686,6 +687,7 @@ static void render_appliance_confirmation(const ha_entity *entity) {
 
 static void all_devices(void) {
     favorites_only = show_hidden = show_environment = home_options = search_editor = 0;
+    xiaomi_only = type_menu = 0;
     connection_prompt = room_browser = unknown_room = 0;
     category = first = room_first = 0;
     room_filter[0] = query[0] = 0;
@@ -716,6 +718,14 @@ static void render_rooms(void) {
 static void render_dashboard(void) {
     if (feedback != CONTROL_NONE) {
         render_control_result();
+        return;
+    }
+    if (type_menu) {
+        label(16, 90, 480, 44, 23, "选择设备类型", 0);
+        label(610, 88, 174, 44, 19, "返回", TYPE_BACK);
+        for (unsigned i = 0; i < sizeof(categories) / sizeof(*categories); ++i)
+            button(16 + (i % 4) * 194, 150 + (i / 4) * 78, 184, 64, 20,
+                   categories[i], TYPE_BASE + i, i == category ? BUTTON_SELECTED : BUTTON_OPTION);
         return;
     }
     if (connection_prompt) {
@@ -845,17 +855,26 @@ static void render_dashboard(void) {
               requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL, BUTTON_PRIMARY);
         return;
     }
-    label(16, 88, 130, 44, 18, "全部设备", RETURN_HOME);
-    label(156, 88, 124, 44, 18, online ? "刷新" : "立即重连", REFRESH);
-    button(290, 88, 150, 44, 18, "我的收藏", SHOW_FAVORITES,
-           favorites_only ? BUTTON_SELECTED : BUTTON_SECONDARY);
-    button(450, 88, 154, 44, 18, query[0] ? "编辑搜索" : "搜索设备", SEARCH,
-           query[0] ? BUTTON_SELECTED : BUTTON_SECONDARY);
-    button(614, 88, 170, 44, 18, show_hidden ? "隐藏设备" : show_environment ? "环境与能耗" : "首页设置", HOME_OPTIONS,
-           show_hidden || show_environment ? BUTTON_SELECTED : BUTTON_SECONDARY);
-    unsigned visible = 0, skip = first, total = rendered_count();
+    label(456, 8, 104, 44, 18, "搜索", SEARCH);
+    label(568, 8, 104, 44, 18, online ? "刷新" : "重连", REFRESH);
+    label(680, 8, 104, 44, 18, "设置", HOME_OPTIONS);
+    int in_room = room_filter[0] || unknown_room;
+    int overview = !in_room && !xiaomi_only && !favorites_only && !show_environment && !show_hidden &&
+                   !query[0] && !category;
+    button(16, 88, 132, 46, 20, "全部设备", RETURN_HOME, overview ? BUTTON_SELECTED : BUTTON_SECONDARY);
+    button(158, 88, 122, 46, 20, "米家", XIAOMI, xiaomi_only ? BUTTON_SELECTED : BUTTON_SECONDARY);
+    button(290, 88, 122, 46, 20, "房间", NEXT_ROOM, in_room ? BUTTON_SELECTED : BUTTON_SECONDARY);
+    button(422, 88, 122, 46, 20, "收藏", SHOW_FAVORITES, favorites_only ? BUTTON_SELECTED : BUTTON_SECONDARY);
+    button(554, 88, 230, 46, 19, categories[category], TYPE_MENU, category ? BUTTON_SELECTED : BUTTON_OPTION);
+    unsigned total = rendered_count();
+    if (first >= total) first = 0;
+    unsigned visible = 0, skip = first;
     if (!total) {
-        if ((room_filter[0] || unknown_room) && active != READ_LIST && next != READ_LIST)
+        if (xiaomi_only && !category && !query[0]) {
+            const char *reason = !live_sources_ready() ? "尚未取得集成来源，请检查实时连接或查看全部设备。" :
+                                 "已载入的可见实体中没有识别到米家来源，请查看全部设备。";
+            label(20, 180, 760, 48, 20, reason, 0);
+        } else if ((room_filter[0] || unknown_room) && active != READ_LIST && next != READ_LIST)
             label(20, 160, 755, 48, 21, "这个房间暂无已载入的可见设备。", 0);
         else if (active == READ_LIST || next == READ_LIST) {
             label(20, 160, 740, 45, 22, "正在同步设备状态…", 0);
@@ -876,13 +895,29 @@ static void render_dashboard(void) {
         int y = 148 + (int)(visible++ / 3) * 134;
         int on = same(entity->state, "on");
         int unavailable = same(entity->state, "unavailable") || same(entity->state, "unknown");
-        uint32_t surface = online && on ? 0x1d3549 : 0x18212b;
+        int running = on || same(entity->state, "cleaning") || same(entity->state, "open") ||
+                      (ha_is_climate(entity) && !same(entity->state, "off") && !unavailable);
+        uint32_t surface = !online || unavailable ? 0x141a20 : running ? 0x183735 : 0x1b242e;
         panel(x, y, 248, 122, surface);
-        card_label(x + 12, y + 10, 224, 34, 22, entity->name[0] ? entity->name : entity->id,
-                   DETAIL_BASE + i, surface, 0xf1f5f9);
-        if (live_room(i)[0]) card_label(x + 12, y + 44, 224, 20, 15, live_room(i), 0, surface, 0x94a3b8);
+        dawan_ui_node *tile = &nodes[node_count - 1];
+        tile->radius = 16;
+        tile->border_width = 1;
+        tile->border = online && running ? 0x29776d : 0x283543;
+        panel(x + 5, y + 5, 238, 55, surface);
+        nodes[node_count - 1].action = DETAIL_BASE + i;
+        nodes[node_count - 1].flags = DAWAN_CLICKABLE;
+        draw_icon(x + 12, y + 16, entity_icon(entity), surface);
+        card_label(x + 46, y + 5, 190, 31, 20, entity->name[0] ? entity->name : entity->id,
+                   0, surface, 0xf1f5f9);
+        char context[100];
+        const char *source = live_xiaomi_source(i);
+        char *suffix = copy(context, source);
+        if (*source && live_room(i)[0]) suffix = copy(suffix, " · ");
+        copy(suffix, live_room(i));
+        card_label(x + 46, y + 35, 190, 26, 16, context[0] ? context : "查看详情", 0,
+                   surface, source[0] ? 0xfbbf64 : 0x94a3b8);
         unsigned control = !show_hidden && active == IDLE && next == IDLE && state_current() && control_allowed(entity) ? ENTITY_BASE + i : 0;
-        char reading[56];
+        char reading[96];
         char *end = copy(reading, entity_state_label(entity));
         if (entity->unit[0] && !unavailable) copy(copy(end, " "), entity->unit);
         if (control) button(x + 12, y + 65, 135, 46, 18, reading, control, on ? BUTTON_SELECTED : BUTTON_OPTION);
@@ -894,8 +929,16 @@ static void render_dashboard(void) {
     }
     if (first) label(16, 414, 160, 50, 18, "上一页", PREVIOUS);
     if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "下一页", NEXT);
-    label(360, 414, 218, 50, 18, "房间", NEXT_ROOM);
-    label(590, 414, 194, 50, 18, categories[category], NEXT_CATEGORY);
+    char summary[96];
+    char *end = digits(summary, total);
+    end = copy(end, " 项");
+    if (total) {
+        end = digits(copy(end, "    第 "), first / VISIBLE_ROWS + 1);
+        end = digits(copy(end, " / "), (total + VISIBLE_ROWS - 1) / VISIBLE_ROWS);
+        end = copy(end, " 页");
+    }
+    if (limited) copy(end, " · 缓存已满");
+    label(365, 420, 415, 42, 18, summary, 0);
 }
 
 static void render(const dawan_app_host *host) {
@@ -908,7 +951,11 @@ static void render(const dawan_app_host *host) {
     background->background = 0x0f141a; background->opacity = 255;
     const char *title = "大万 Smart Home";
     if (page == DASHBOARD && !room_browser) {
-        if (unknown_room) title = "归属未知的设备";
+        title = "家庭总览";
+        if (xiaomi_only) title = "米家设备";
+        else if (show_hidden) title = "隐藏设备";
+        else if (show_environment) title = "环境与能耗";
+        else if (unknown_room) title = "归属未知的设备";
         else if (room_filter[0]) {
             for (unsigned i = 0; i < live_area_count(); ++i)
                 if (same(room_filter, live_area_key(i))) title = live_area_name(i);
@@ -916,7 +963,7 @@ static void render(const dawan_app_host *host) {
         else if (query[0] || category) title = "筛选结果";
         else if (limited) title = "全部设备 · 已载入 64 项";
     }
-    label(16, 13, 768, 35, 30, title, 0);
+    label(16, 13, 428, 35, 28, title, 0);
     char freshness[112];
     if (page == DASHBOARD && !online && latest_sync && now >= latest_sync) {
         uint64_t elapsed = now - latest_sync;
@@ -1563,6 +1610,15 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             return;
         }
         if (action == RETURN_HOME) { all_devices(); dirty = 1; return; }
+        if (type_menu) {
+            if (action == TYPE_BACK) type_menu = 0;
+            if (action >= TYPE_BASE && action < TYPE_BASE + sizeof(categories) / sizeof(*categories)) {
+                category = action - TYPE_BASE;
+                first = type_menu = 0;
+            }
+            dirty = 1;
+            return;
+        }
         if (room_browser) {
             unsigned areas = live_area_count();
             if (action == ROOM_PREV && room_first >= 6) room_first -= 6;
@@ -1597,7 +1653,7 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             } else if (action == SHOW_HIDDEN || action == SHOW_ENVIRONMENT) {
                 show_hidden = action == SHOW_HIDDEN && !show_hidden;
                 show_environment = action == SHOW_ENVIRONMENT && !show_environment;
-                unknown_room = 0;
+                xiaomi_only = unknown_room = 0;
                 favorites_only = category = first = 0;
                 query[0] = room_filter[0] = 0;
                 home_options = 0;
@@ -1652,6 +1708,11 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
         if (action == REFRESH && active == IDLE && next == IDLE) {
             selected = -1;
             next = READ_LIST;
+        } else if (action == TYPE_MENU) {
+            type_menu = 1;
+        } else if (action == XIAOMI) {
+            all_devices();
+            xiaomi_only = 1;
         } else if (action == SHOW_FAVORITES) {
             int open_favorites = !favorites_only;
             all_devices();
@@ -1666,7 +1727,8 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             all_devices();
             room_browser = 1;
         } else if (action == SEARCH) {
-            all_devices();
+            if (!xiaomi_only && !room_filter[0] && !unknown_room && !query[0]) all_devices();
+            first = 0;
             search_editor = 1;
         } else if (action == NEXT_CATEGORY) {
             category = (category + 1) % (sizeof(categories) / sizeof(categories[0]));

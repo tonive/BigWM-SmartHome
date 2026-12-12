@@ -12,6 +12,8 @@ int live_active(void);
 int live_ready(void);
 void live_clear(void);
 void live_reset_rooms(unsigned entities);
+const char *live_xiaomi_source(unsigned entity);
+int live_sources_ready(void);
 const char *live_room(unsigned entity);
 const char *live_area_id(unsigned entity);
 unsigned live_area_count(void);
