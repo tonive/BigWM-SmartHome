@@ -38,6 +38,7 @@ python "$sdk/tools/screenshot.py" --out .local/screen.png
 
 ```powershell
 python "$sdk/tools/build_elf.py" app --out .local/app-package --cc "$gcc"
+python tools/package_icons.py .local/app-package
 python "$sdk/skills/wanmo-app-dev/scripts/package_app.py" --kind elf --sdk-root "$sdk" --package .local/app-package --output .local/app-delivery
 ```
 

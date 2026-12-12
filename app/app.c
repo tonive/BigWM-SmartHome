@@ -1,5 +1,6 @@
 #include "dawan_services.h"
 #include "ha.h"
+#include "icons.h"
 #include "pair.h"
 #include "live.h"
 
@@ -204,6 +205,29 @@ static dawan_ui_node *text_node(int x, int y, int width, int height, int size, c
     return n;
 }
 
+static const char *entity_icon(const ha_entity *entity) {
+    static const struct { const char *domain, *asset; } types[] = {
+        {"light", ICON_LIGHT}, {"switch", ICON_SWITCH}, {"input_boolean", ICON_SWITCH},
+        {"fan", ICON_FAN}, {"climate", ICON_CLIMATE}, {"cover", ICON_COVER},
+        {"humidifier", ICON_HUMIDIFIER}, {"vacuum", ICON_VACUUM},
+        {"scene", ICON_SCENE}, {"script", ICON_SCRIPT}
+    };
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        unsigned j = 0;
+        while (types[i].domain[j] && types[i].domain[j] == entity->id[j]) ++j;
+        if (!types[i].domain[j] && entity->id[j] == '.') return types[i].asset;
+    }
+    return ICON_SENSOR;
+}
+
+static void draw_icon(int x, int y, const char *asset, uint32_t background) {
+    dawan_ui_node *n = text_node(x, y, 24, 24, 0, "");
+    n->kind = DAWAN_IMAGE;
+    n->flags = DAWAN_CONTAIN;
+    n->background = background;
+    copy(n->asset, asset);
+}
+
 static dawan_ui_node *button(int x, int y, int width, int height, int size, const char *text,
                              unsigned action, enum button_style style) {
     dawan_ui_node *box = text_node(x, y, width, height, 0, "");
@@ -221,6 +245,13 @@ static dawan_ui_node *button(int x, int y, int width, int height, int size, cons
     caption->align = 1;
     caption->background = box->background;
     caption->foreground = box->foreground;
+    if (action == EDIT_ENDPOINT || action == EDIT_TOKEN || (action >= DETAIL_BASE && action < DETAIL_BASE + count)) {
+        caption->x += 27;
+        caption->width -= 27;
+        const char *asset = action == EDIT_ENDPOINT ? ICON_SERVER : action == EDIT_TOKEN ? ICON_KEY :
+                            entity_icon(&entities[action - DETAIL_BASE]);
+        draw_icon(x + 7, y + (height - 24) / 2, asset, box->background);
+    }
     return box;
 }
 
@@ -245,10 +276,13 @@ static void panel(int x, int y, int width, int height, uint32_t color) {
 
 static void card_label(int x, int y, int width, int height, int size, const char *text,
                        unsigned action, uint32_t surface, uint32_t foreground) {
-    label(x, y, width, height, size, text, action);
-    dawan_ui_node *n = &nodes[node_count - 1];
+    if (action) {
+        button(x, y, width, height, size, text, action, BUTTON_SECONDARY);
+        return;
+    }
+    dawan_ui_node *n = text_node(x, y, width, height, size, text);
     n->foreground = foreground;
-    if (!action) n->background = surface;
+    n->background = surface;
 }
 
 static int preference_index(const char list[][HA_ENTITY_ID_SIZE], unsigned size, const char *id) {
@@ -444,7 +478,8 @@ static void render_search(void) {
         if (!matches_filters(entity)) continue;
         int y = 140 + (int)shown++ * 65;
         panel(16, y, 416, 58, 0x18212b);
-        card_label(27, y + 9, 267, 38, 20, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
+        draw_icon(27, y + 17, entity_icon(entity), 0x18212b);
+        card_label(58, y + 9, 236, 38, 20, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
         unsigned control = active == IDLE && next == IDLE && state_current() && control_allowed(entity) ? ENTITY_BASE + i : 0;
         if (control) button(302, y + 7, 118, 44, 18, entity_state_label(entity), control, BUTTON_OPTION);
         else card_label(302, y + 7, 118, 44, 18, entity_state_label(entity), 0, 0x18212b, 0x94a3b8);

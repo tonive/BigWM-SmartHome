@@ -17,3 +17,9 @@
 ```
 
 测试使用虚构数据，覆盖实体解析、操作确认和回读、HTTP 明文确认与认证失败、房间映射、WSS 状态增量和连接丢失后的退回。运行测试不需要 HA、真实令牌或设备。覆盖的 SDK、端口访问、旧版实测及降级策略见 [环境报告](ENVIRONMENT_REPORT.md)、[SDK 能力报告](SDK_CAPABILITY_REPORT.md)、[链路验证](PHASE01_REPORT.md) 和 [应用主体](PHASE02_REPORT.md)。
+
+### 设备图标开发包
+
+12 张原创 24×24 透明 PNG 随包加载。设备卡片与搜索结果按实体域共用图标，设备名称与状态保留文字。连接设置的地址与令牌使用不同图形。图标语义参考 [Home Assistant 图标说明](https://www.home-assistant.io/docs/frontend/icons/)。
+
+三组主机回归通过。官方工具校验 ELF 和全部 PNG 的哈希，开发 ZIP 为 92280 字节，SHA256 为 `e09124ade0f25c11e52f046d4ef3c0846620117e7be0c70d4e897fdc74e2def2`。7B 安装回执一致，启动后的实屏截图确认服务器和钥匙图标清晰显示。当前实例已恢复地址和收藏，需配置本次会话令牌后验收真实设备列表与搜索结果。
