@@ -2,6 +2,7 @@
 #include <string.h>
 #include "app.c"
 
+static connection_store saved_test;
 static unsigned submissions;
 static unsigned get_status;
 static const char *get_body;
@@ -11,6 +12,14 @@ static const char *payload;
 static unsigned request_kind = DAWAN_HTTP;
 
 static int32_t accept_request(uint64_t instance, const dawan_job *request) {
+    if (request->kind == DAWAN_SECRET_GET || request->kind == DAWAN_SECRET_PUT) {
+        assert(!strcmp(request->key, "ha_test_logins"));
+        if (request->kind == DAWAN_SECRET_PUT) {
+            assert(request->bytes == sizeof(saved_test));
+            memcpy(&saved_test, request->body, sizeof(saved_test));
+        }
+        return DAWAN_OK;
+    }
     assert(request->kind == request_kind && request->generation == instance);
     if (request_kind == DAWAN_HTTP) {
         assert(!strcmp(request->method, method));
@@ -34,6 +43,11 @@ static int32_t dispatch_result(uint64_t instance, dawan_result *result, uint8_t 
     result->kind = DAWAN_DONE;
     result->result = DAWAN_OK;
     result->status = get_status;
+    if (active == LOAD_PROFILES || active == VERIFY_PROFILES || active == WRITE_PROFILES) {
+        result->bytes = active == WRITE_PROFILES ? 0 : sizeof(saved_test);
+        memcpy(buffer, &saved_test, result->bytes);
+        return DAWAN_OK;
+    }
     result->bytes = (uint32_t)strlen(get_body);
     assert(result->bytes < capacity);
     memcpy(buffer, get_body, result->bytes);
@@ -724,5 +738,58 @@ int main(void) {
     handle(&stream, RETURN_HOME);
     assert(!connection_prompt && online && !unknown_room && !room_browser);
     assert(!strcmp(authorization, "Bearer synthetic.value.here"));
+    secret_key = "ha_test_logins";
+    session_stars = "ha_test_stars";
+    favorites_ready = 0;
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        copy(endpoint, slot ? "https://b.example.test" : "https://a.example.test");
+        copy(authorization, slot ? "Bearer synthetic.second.abcdefghijklmnop" :
+                                   "Bearer synthetic.first.abcdefghijklmnop");
+        profile_menu = 1;
+        handle(&stream, SAVE_A + slot);
+        assert(next == IDLE && profile_action);
+        handle(&stream, PROFILE_CONFIRM);
+        assert(next == WRITE_PROFILES);
+        submit(host);
+        poll(host);
+        assert(next == VERIFY_PROFILES);
+        submit(host);
+        poll(host);
+        assert(valid_profiles(&profiles) && profiles.automatic == slot + 1);
+    }
+    wipe(&profiles, sizeof(profiles));
+    next = LOAD_PROFILES;
+    submit(host);
+    poll(host);
+    assert(current_slot == 2 && !strcmp(endpoint, "https://b.example.test"));
+    assert(!strcmp(authorization, "Bearer synthetic.second.abcdefghijklmnop"));
+    assert(!strcmp(favorites_key, "ha_test_b") && next == READ_LIST);
+    next = IDLE;
+    profile_menu = 1;
+    handle(&stream, USE_A);
+    assert(current_slot == 1 && !strcmp(endpoint, "https://a.example.test"));
+    assert(!strcmp(authorization, "Bearer synthetic.first.abcdefghijklmnop"));
+    publish_catalog(0, 0);
+    assert(next == WRITE_PROFILES);
+    submit(host);
+    poll(host);
+    submit(host);
+    poll(host);
+    assert(profiles.automatic == 1 && next == LOAD_FAVORITES);
+    next = IDLE;
+    profile_menu = 1;
+    handle(&stream, REMOVE_A);
+    handle(&stream, PROFILE_CONFIRM);
+    submit(host);
+    poll(host);
+    submit(host);
+    poll(host);
+    assert(!saved_test.automatic && !saved_test.slots[0].token[0] && saved_test.slots[1].token[0]);
+    saved_test.automatic = 3;
+    assert(!valid_profiles(&saved_test));
+    http_session = 1;
+    handle(&stream, SAVE_A);
+    handle(&stream, PROFILE_CONFIRM);
+    assert(next == IDLE);
     return 0;
 }

@@ -10,7 +10,7 @@ static const dawan_module_info module = {
 };
 
 enum page { STARTING, SETUP, PAIRING, DASHBOARD };
-enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, SAVE_FAVORITES,
+enum operation { IDLE, HOST_INFO, LOAD_PROFILES, WRITE_PROFILES, VERIFY_PROFILES, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, SAVE_FAVORITES,
                  VERIFY_FAVORITES, FORGET_ENDPOINT, READ_LIST, READ_CONTROL_START, SET_STATE, VERIFY_STATE };
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
@@ -23,7 +23,8 @@ enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS
               HUMIDITY_DOWN, HUMIDITY_UP, HUMIDITY_POWER, VACUUM_BASE = 380,
               HOME_OPTIONS = 390, SHOW_ENVIRONMENT, SHOW_HIDDEN, REFRESH_INTERVAL, DEFAULT_HOME, NEXT_ROOM,
               DETAIL_BACK, DETAIL_HIDE, DETAIL_UP, DETAIL_DOWN, CLEAR_TOKEN, FORGET_PROFILE, CONFIRM_FORGET,
-              CONFIRM_HTTP, RETURN_HOME, CHANGE_CONNECTION, ROOM_PREV, ROOM_NEXT, ROOM_UNKNOWN, XIAOMI, TYPE_MENU, TYPE_BACK, TYPE_BASE = 580,
+              CONFIRM_HTTP, RETURN_HOME, CHANGE_CONNECTION, ROOM_PREV, ROOM_NEXT, ROOM_UNKNOWN, XIAOMI, TYPE_MENU, TYPE_BACK, MANAGE, SAVE_A, SAVE_B,
+              USE_A, USE_B, REMOVE_A, REMOVE_B, PROFILE_CONFIRM, PROFILE_CANCEL, TYPE_BASE = 580,
               DETAIL_BASE = FAVORITE_BASE + HA_ENTITY_LIMIT, ROOM_BASE = DETAIL_BASE + HA_ENTITY_LIMIT };
 enum { VISIBLE_ROWS = 6 };
 enum { CLIMATE_FAN_PAGE_SIZE = 4 };
@@ -93,6 +94,24 @@ static const char *const vacuum_routes[] = {"/start", "/pause", "/stop", "/retur
 static const unsigned refresh_ms[] = {5000, 15000, 30000};
 static const char *const refresh_labels[] = {"备用刷新 5 秒", "备用刷新 15 秒", "备用刷新 30 秒"};
 static const char *notice, *endpoint_key, *favorites_key;
+
+// Kept together so selecting another server cannot mix its address and bearer token.
+typedef struct { char address[HA_ENDPOINT_SIZE], token[512]; } saved_connection;
+typedef struct { char version[4]; uint8_t automatic; saved_connection slots[2]; } connection_store;
+static connection_store profiles, pending_profiles;
+static const char *secret_key, *session_stars;
+static int profile_menu, profile_action, current_slot, switching_slot;
+static enum operation after_profile_write;
+static int profiles_locked, production_store;
+static const char *slot_stars(unsigned slot) {
+    int prod = production_store;
+    if (slot == 1) return prod ? "ha_prod_a" : "ha_test_a";
+    if (slot == 2) return prod ? "ha_prod_b" : "ha_test_b";
+    return session_stars;
+}
+
+static const char *const slot_titles[] = {"连接 A", "连接 B"};
+static void connect_to_ha(void);
 
 static void wipe(volatile void *buffer, size_t size) {
     volatile uint8_t *at = buffer;
@@ -717,6 +736,37 @@ static void render_rooms(void) {
     label(390, 412, 385, 48, 19, "未分配或归属未知的设备", ROOM_UNKNOWN);
 }
 
+static void render_profiles(void) {
+    if (profile_action) {
+        int remove = profile_action >= REMOVE_A;
+        unsigned slot = remove ? profile_action - REMOVE_A : profile_action - SAVE_A;
+        label(36, 104, 740, 42, 24, remove ? "忘记此连接及其本机令牌？" : "记住此连接并在启动时自动连接？", 0);
+        label(36, 158, 720, 36, 20, slot_titles[slot], 0);
+        label(36, 202, 730, 38, 20, remove ? profiles.slots[slot].address : endpoint, 0);
+        label(36, 256, 740, 44, 18, remove ? "保留当前会话。可在 HA 中撤销令牌。" :
+              "将覆盖此位置。设备凭据区按应用隔离，未确认静态加密。", 0);
+        label(36, 350, 330, 60, 21, "取消", PROFILE_CANCEL);
+        button(408, 350, 340, 60, 21, remove ? "确认忘记" : "记住并自动连接", PROFILE_CONFIRM,
+               remove ? BUTTON_DANGER : BUTTON_PRIMARY);
+        return;
+    }
+    label(20, 90, 740, 42, 24, "管理连接", 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        int y = 146 + 104 * i;
+        int saved = profiles.slots[i].address[0] != 0;
+        label(20, y, 100, 36, 20, slot_titles[i], 0);
+        label(120, y, 650, 36, 19, saved ? profiles.slots[i].address : "空闲", 0);
+        if (saved && !profiles_locked) {
+            label(20, y + 38, 205, 46, 18, profiles.automatic == i + 1 ? "连接 · 自动" : "连接", USE_A + i);
+            label(235, y + 38, 160, 46, 18, "忘记", REMOVE_A + i);
+        }
+        if (page == DASHBOARD && online && !http_session && !profiles_locked)
+            label(408, y + 38, 345, 46, 18, saved ? "用当前连接覆盖" : "记住当前连接", SAVE_A + i);
+    }
+    label(20, 393, 330, 54, 20, "返回", DETAIL_BACK);
+    if (page == DASHBOARD) label(370, 393, 390, 54, 20, "配置其他服务器", SETTINGS);
+}
+
 static void render_dashboard(void) {
     if (feedback != CONTROL_NONE) {
         render_control_result();
@@ -731,7 +781,7 @@ static void render_dashboard(void) {
         return;
     }
     if (connection_prompt) {
-        label(120, 150, 570, 65, 23, "更换连接将结束当前会话，需要重新填写令牌。", 0);
+        label(120, 150, 570, 65, 23, "配置其他服务器将结束当前会话，已记住的连接可再次使用。", 0);
         label(120, 296, 260, 65, 20, "返回首页", RETURN_HOME);
         label(415, 296, 260, 65, 20, "确认更换连接", CHANGE_CONNECTION);
         return;
@@ -749,7 +799,7 @@ static void render_dashboard(void) {
         label(412, 190, 264, 52, 20, home_favorites ? "默认显示收藏" : "默认显示全部", DEFAULT_HOME);
         label(124, 255, 264, 52, 20, show_hidden ? "返回普通设备" : "管理隐藏设备", SHOW_HIDDEN);
         label(412, 255, 264, 52, 20, show_environment ? "返回设备列表" : "查看环境与能耗", SHOW_ENVIRONMENT);
-        label(124, 322, 552, 40, 18, "更换 Home Assistant 连接", SETTINGS);
+        label(124, 322, 552, 40, 18, "管理连接 · 记住或切换 HA", MANAGE);
         label(124, 370, 552, 46, 20, "返回", DETAIL_BACK);
         return;
     }
@@ -869,7 +919,7 @@ static void render_dashboard(void) {
     button(422, 88, 122, 46, 20, "收藏", SHOW_FAVORITES, favorites_only ? BUTTON_SELECTED : BUTTON_SECONDARY);
     button(554, 88, 230, 46, 19, categories[category], TYPE_MENU, category ? BUTTON_SELECTED : BUTTON_OPTION);
     unsigned total = rendered_count();
-    if (first >= total) first = 0;
+    if (first >= total && (!xiaomi_only || live_sources_ready())) first = 0;
     unsigned visible = 0, skip = first;
     if (!total) {
         if (xiaomi_only && !category && !query[0]) {
@@ -931,6 +981,7 @@ static void render_dashboard(void) {
     }
     if (first) label(16, 414, 160, 50, 18, "上一页", PREVIOUS);
     if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "下一页", NEXT);
+    if (xiaomi_only && !live_sources_ready()) return;
     char summary[96];
     char *end = digits(summary, total);
     end = copy(end, " 项");
@@ -974,10 +1025,13 @@ static void render(const dawan_app_host *host) {
         copy(minutes ? digits(out, minutes) : copy(out, "不到 1"), " 分钟前");
         label(20, 53, 760, 32, 18, freshness, 0);
     } else label(20, 53, 760, 32, 18, notice, 0);
-    if (page == SETUP) {
+    if (profile_menu) {
+        render_profiles();
+    } else if (page == SETUP) {
+        if (active == IDLE && next == IDLE) label(574, 8, 204, 44, 19, "管理连接", MANAGE);
         button(20, 86, 174, 34, 19, "服务器地址", EDIT_ENDPOINT, edit_token ? BUTTON_SECONDARY : BUTTON_SELECTED);
         button(204, 86, 159, 34, 19, "访问令牌", EDIT_TOKEN, edit_token ? BUTTON_SELECTED : BUTTON_SECONDARY);
-        if (next == IDLE && active == IDLE && endpoint[0]) label(377, 86, 139, 34, 19, "解除绑定", FORGET_PROFILE);
+        if (next == IDLE && active == IDLE && endpoint[0]) label(377, 86, 139, 34, 19, "清除地址", FORGET_PROFILE);
         if (next == IDLE && active == IDLE) label(530, 86, 248, 34, 19, "从电脑配置", PAIR_FROM_PC);
         label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "令牌已输入（隐藏）" : "请输入令牌（隐藏）") : endpoint, 0);
         keyboard();
@@ -988,7 +1042,7 @@ static void render(const dawan_app_host *host) {
             panel(100, 104, 600, 330, 0x18212b);
             card_label(124, 136, 552, 44, 25, forget_confirm ? "解除 Home Assistant 绑定" : "使用局域网 HTTP",
                        0, 0x18212b, 0xf1f5f9);
-            card_label(124, 205, 552, 38, 19, forget_confirm ? "将清除本机地址、令牌和首页设置。" :
+            card_label(124, 205, 552, 38, 19, forget_confirm ? "清除当前地址和临时设置。保存的连接请在管理连接中忘记。" :
                        "HTTP 会明文传输令牌。仅在可信局域网继续。", 0, 0x18212b, 0x94a3b8);
             label(124, 348, 264, 57, 21, "取消", DETAIL_BACK);
             button(412, 348, 264, 57, 21, forget_confirm ? "确认解除" : "本次允许 HTTP",
@@ -1133,6 +1187,28 @@ static void choose_entity(unsigned index) {
     search_editor = 0;
 }
 
+static int valid_profiles(const connection_store *data) {
+    if (data->version[0] != 'H' || data->version[1] != 'A' || data->version[2] != '0' ||
+        data->version[3] != '1' || data->automatic > 2) return 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        const saved_connection *c = &data->slots[i];
+        if (c->address[sizeof(c->address)-1] || c->token[sizeof(c->token)-1]) return 0;
+        if (!c->address[0] && !c->token[0] && data->automatic != i + 1) continue;
+        if (!ha_endpoint_valid(c->address) || !ha_token_valid(c->token)) return 0;
+    }
+    return 1;
+}
+
+static void use_saved_connection(unsigned slot) {
+    const saved_connection *saved = &profiles.slots[slot - 1];
+    wipe(authorization, sizeof(authorization));
+    copy(endpoint, saved->address);
+    copy(authorization + 7, saved->token);
+    current_slot = slot;
+    http_session = settings_pending = switching_slot = profile_menu = 0;
+    connect_to_ha();
+}
+
 static void enter_settings(void) {
     wipe(authorization, sizeof(authorization));
     online = 0;
@@ -1141,7 +1217,21 @@ static void enter_settings(void) {
     settings_pending = 0;
     search_editor = 0;
     http_session = http_confirm = 0;
-    status("Connection settings");
+    current_slot = profile_menu = 0;
+    favorites_key = session_stars;
+    status("可从电脑配置，或在管理连接中选用已保存的服务器。");
+}
+
+static void finish_switch(void) {
+    if (switching_slot) use_saved_connection(switching_slot);
+    else enter_settings();
+}
+
+static void profile_failed(void) {
+    wipe(&pending_profiles, sizeof(pending_profiles));
+    profiles_locked = 1;
+    after_profile_write = 0;
+    status("未能核对凭据保存结果，请重启后检查管理连接。");
 }
 
 static void submit(const dawan_app_host *host) {
@@ -1153,7 +1243,14 @@ static void submit(const dawan_app_host *host) {
         .generation = host->ui.base.instance, .id = ++job_id,
         .url = "", .method = "", .header_name = "", .header_value = "", .key = ""
     };
-    if (op >= HOST_INFO && op <= FORGET_ENDPOINT) {
+    if (op >= LOAD_PROFILES && op <= VERIFY_PROFILES) {
+        job.kind = op == WRITE_PROFILES ? DAWAN_SECRET_PUT : DAWAN_SECRET_GET;
+        job.key = secret_key;
+        if (op == WRITE_PROFILES) {
+            job.body = (const uint8_t *)&pending_profiles;
+            job.bytes = sizeof(pending_profiles);
+        }
+    } else if (op >= HOST_INFO && op <= FORGET_ENDPOINT) {
         job.kind = op == HOST_INFO ? DAWAN_HOST_INFO :
             op == SAVE_ENDPOINT || op == SAVE_FAVORITES || op == FORGET_ENDPOINT ? DAWAN_KV_PUT : DAWAN_KV_GET;
         if (op != HOST_INFO) job.key = op >= LOAD_FAVORITES && op <= VERIFY_FAVORITES ? favorites_key : endpoint_key;
@@ -1235,6 +1332,12 @@ static void submit(const dawan_app_host *host) {
     if (rc == DAWAN_OK) {
         active = op;
         dirty = 1;
+    } else if (op == LOAD_PROFILES) {
+        profiles_locked = 1;
+        next = LOAD_ENDPOINT;
+    } else if (op == WRITE_PROFILES || op == VERIFY_PROFILES) {
+        next = after_profile_write == LOAD_FAVORITES ? LOAD_FAVORITES : IDLE;
+        profile_failed();
     } else if (op == READ_LIST || op == READ_CONTROL_START || op == SET_STATE || op == VERIFY_STATE) {
         offline(op == SET_STATE ? "Control was not submitted. Refreshing connection." :
                 "Request unavailable. Waiting to refresh.");
@@ -1263,13 +1366,13 @@ static void publish_catalog(unsigned parsed, int partial) {
     int catalog_changed = count != parsed;
     for (unsigned i = 0; !catalog_changed && i < parsed; ++i)
         catalog_changed = !same(entities[i].id, staging[i].id);
-    if (catalog_changed || !catalog_at || now >= catalog_at) {
+    if (catalog_changed || !catalog_at) {
         live_reset_rooms(parsed);
         if (catalog_changed) {
             detail = -1;
             first = 0;
         }
-    }
+    } else if (parsed && (now >= catalog_at || !live_sources_ready())) live_refresh_rooms();
     memcpy(entities, staging, parsed * sizeof(*entities));
     count = parsed;
     limited = partial;
@@ -1280,7 +1383,16 @@ static void publish_catalog(unsigned parsed, int partial) {
     latest_sync = now;
     refresh_at = now + refresh_ms[refresh_preference];
     catalog_at = now + 120000;
-    if (save_endpoint) { next = SAVE_ENDPOINT; save_endpoint = 0; }
+    if (save_endpoint) {
+        save_endpoint = 0;
+        next = current_slot ? LOAD_FAVORITES : SAVE_ENDPOINT;
+        if (current_slot && profiles.automatic != current_slot) {
+            pending_profiles = profiles;
+            pending_profiles.automatic = current_slot;
+            after_profile_write = LOAD_FAVORITES;
+            next = WRITE_PROFILES;
+        }
+    }
     if (now >= control_note_until) status(http_session ? "已连接 · HTTP 明文" : "已连接 · HTTPS");
 }
 
@@ -1298,9 +1410,48 @@ static void poll(const dawan_app_host *host) {
         int environment = valid ? ha_environment(response, result.bytes) : 0;
         if (environment) {
             endpoint_key = environment == 1 ? "ha_prod_origin" : "ha_test_origin";
-            favorites_key = environment == 1 ? "ha_prod_stars" : "ha_test_stars";
-            next = LOAD_ENDPOINT;
+            favorites_key = session_stars = environment == 1 ? "ha_prod_stars" : "ha_test_stars";
+            production_store = environment == 1;
+            secret_key = production_store ? "ha_prod_logins" : "ha_test_logins";
+            next = LOAD_PROFILES;
         } else status("Required OneOS services are unavailable.");
+    } else if (op == LOAD_PROFILES) {
+        if (valid && result.bytes == sizeof(profiles)) {
+            memcpy(&profiles, response, sizeof(profiles));
+            if (!valid_profiles(&profiles)) {
+                profiles_locked = 1;
+                wipe(&profiles, sizeof(profiles));
+            }
+        } else if (result.bytes) profiles_locked = 1;
+        if (profiles.automatic) use_saved_connection(profiles.automatic);
+        else next = LOAD_ENDPOINT;
+    } else if (op == WRITE_PROFILES) {
+        if (valid) next = VERIFY_PROFILES;
+        else {
+            next = after_profile_write == LOAD_FAVORITES ? LOAD_FAVORITES : IDLE;
+            profile_failed();
+        }
+    } else if (op == VERIFY_PROFILES) {
+        int matched = valid && result.bytes == sizeof(pending_profiles);
+        for (unsigned i = 0; matched && i < sizeof(pending_profiles); ++i)
+            matched = response[i] == ((const uint8_t *)&pending_profiles)[i];
+        next = after_profile_write == LOAD_FAVORITES ? LOAD_FAVORITES : IDLE;
+        if (!matched) profile_failed();
+        else {
+            if (after_profile_write == SAVE_FAVORITES) {
+                current_slot = pending_profiles.automatic;
+                favorites_key = slot_stars(current_slot);
+                if (favorites_ready) next = SAVE_FAVORITES;
+            } else if (current_slot && !pending_profiles.slots[current_slot - 1].address[0]) {
+                current_slot = 0;
+                favorites_key = session_stars;
+            }
+            profiles = pending_profiles;
+            wipe(&pending_profiles, sizeof(pending_profiles));
+            after_profile_write = 0;
+            control_note_until = now + 10000;
+            status("连接设置已保存并核对。");
+        }
     } else if (op == LOAD_ENDPOINT) {
         if (forget_pending) {
             int cleared = valid && result.bytes == 1 && response[0] == '-' && forget_pending == 1;
@@ -1350,7 +1501,7 @@ static void poll(const dawan_app_host *host) {
             matched = response[i] == (uint8_t)favorite_record[i];
         wipe(favorite_record, sizeof(favorite_record));
         control_note_until = now + 15000;
-        status(matched ? "首页设置已保存。" : "本次会话已更新，未能核对保存结果。");
+        status(matched ? (profile_menu ? "连接和首页设置已保存。" : "首页设置已保存。") : "本次会话已更新，未能核对保存结果。");
         if (matched) report(&host->ui.base, 7922, "Favorites saved and read back");
         if (forget_pending) {
             if (!matched) forget_pending = 2;
@@ -1369,7 +1520,9 @@ static void poll(const dawan_app_host *host) {
         edit_token = 1;
         selected = -1;
         feedback = CONTROL_NONE;
-        status("认证失败，请重新配置 Home Assistant 令牌。");
+        profile_menu = profile_action = current_slot = 0;
+        favorites_key = session_stars;
+        status("认证失败，请重新配置令牌或在管理连接中忘记旧连接。");
     } else if (op == READ_LIST) {
         unsigned parsed;
         int partial;
@@ -1515,6 +1668,7 @@ static void poll(const dawan_app_host *host) {
 static void connect_to_ha(void) {
     static const char prefix[] = "Bearer ";
     for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
+    favorites_key = slot_stars(current_slot);
     large_catalog = reading_catalog = 0;
     all_devices();
     page = DASHBOARD;
@@ -1547,8 +1701,56 @@ static void edit_field(char *field, unsigned capacity, unsigned action) {
     }
 }
 
+static void manage_connection(unsigned action) {
+    if (active != IDLE || next != IDLE || settings_pending) return;
+    dirty = 1;
+    if (profile_action) {
+        int choice = profile_action;
+        profile_action = 0;
+        if (action != PROFILE_CONFIRM || profiles_locked) return;
+        int remove = choice >= REMOVE_A;
+        unsigned slot = remove ? choice - REMOVE_A : choice - SAVE_A;
+        if (!remove && (page != DASHBOARD || !online || http_session ||
+                        !ha_endpoint_valid(endpoint) || !ha_token_valid(authorization + 7))) return;
+        pending_profiles = profiles;
+        memcpy(pending_profiles.version, "HA01", 4);
+        saved_connection *saved = &pending_profiles.slots[slot];
+        wipe(saved, sizeof(*saved));
+        after_profile_write = IDLE;
+        if (remove) {
+            if (pending_profiles.automatic == slot + 1) pending_profiles.automatic = 0;
+        } else {
+            copy(saved->address, endpoint);
+            copy(saved->token, authorization + 7);
+            pending_profiles.automatic = slot + 1;
+            after_profile_write = SAVE_FAVORITES;
+        }
+        next = WRITE_PROFILES;
+        status("正在保存连接…");
+        return;
+    }
+    if (action == DETAIL_BACK) profile_menu = 0;
+    else if (action == SETTINGS && page == DASHBOARD) {
+        profile_menu = 0;
+        connection_prompt = 1;
+    } else if ((action == USE_A || action == USE_B) && profiles.slots[action - USE_A].address[0]) {
+        switching_slot = action - USE_A + 1;
+        settings_pending = 1;
+        if (!live_active()) finish_switch();
+        else status("正在切换连接…");
+    } else if (action == SAVE_A || action == SAVE_B || action == REMOVE_A || action == REMOVE_B)
+        profile_action = action;
+}
+
 static void handle(const dawan_streaming_host *stream, unsigned action) {
-    if (!action || draining_stream || reading_catalog) return;
+    if (!action || draining_stream || reading_catalog || settings_pending) return;
+    if (profile_menu) { manage_connection(action); return; }
+    if (action == MANAGE && (page == SETUP || home_options) && active == IDLE && next == IDLE) {
+        home_options = 0;
+        profile_menu = dirty = 1;
+        if (profiles_locked) status("凭据区读取异常，已暂停保存。");
+        return;
+    }
     if (page == PAIRING) {
         if (action == PAIR_CANCEL) pair_cancel();
         return;
@@ -1916,6 +2118,8 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         host->jobs->cancel(base->instance, base->instance);
         if (host->jobs->drained(base->instance, base->instance) != DAWAN_OK) return DAWAN_BUSY;
         pair_clear();
+        wipe(&profiles, sizeof(profiles));
+        wipe(&pending_profiles, sizeof(pending_profiles));
         live_clear();
         wipe(authorization, sizeof(authorization));
         wipe(response, sizeof(response));
@@ -1932,6 +2136,9 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         return host->retire_ui(base->instance);
     }
     if (event == DAWAN_START) {
+        wipe(&profiles, sizeof(profiles));
+        wipe(&pending_profiles, sizeof(pending_profiles));
+        profile_action = profile_menu = current_slot = switching_slot = profiles_locked = after_profile_write = 0;
         large_catalog = reading_catalog = draining_stream = 0;
         revision = 0; job_id = 0; page = STARTING; active = IDLE; next = HOST_INFO;
         selected = -1; online = 0; count = first = favorite_count = failures = 0;
@@ -2019,6 +2226,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         }
         draining_stream = 0;
         refresh_at = now;
+        if (settings_pending) finish_switch();
     }
     if (page == DASHBOARD && active == IDLE) {
         if (live_active()) {
@@ -2049,12 +2257,12 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
                 draining_stream = 1;
                 offline("正在释放旧连接，完成后自动重连…");
             } else if (result == LIVE_FALLBACK) {
-                if (next != SAVE_FAVORITES && next != VERIFY_FAVORITES) next = IDLE;
+                if (next != SAVE_FAVORITES && next != VERIFY_FAVORITES && next != WRITE_PROFILES) next = IDLE;
                 offline("实时连接已断开，正在通过 HTTPS 重连…");
                 live_retry_at = now + 10000;
                 report(base, 7910, "Live connection lost");
             }
-            if (!live_active() && settings_pending && page == DASHBOARD) enter_settings();
+            if (!live_active() && settings_pending && page == DASHBOARD && !draining_stream) finish_switch();
         } else if (next == IDLE) {
             if (now >= refresh_at) {
                 selected = -1;

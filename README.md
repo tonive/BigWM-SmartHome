@@ -49,7 +49,7 @@
 2. 在 HA 的用户资料页面创建长期访问令牌，并使用专用的非管理员账号。应用内填写 HA 地址、端口和令牌后测试连接。
 3. 配置收藏和显示顺序，按实体能力使用控制项。解绑时清除大万本地凭据，并在 HA 用户资料页面撤销令牌。
 
-HTTP 仅在用户为本次会话确认且目标为可信局域网的私有 IPv4 地址时启用，令牌会以明文穿过该连接。令牌仅保存在当前会话内存。大万退出后结束监控，断线期间不接受控制。 [使用指南](docs/USER_GUIDE.md) · [NAS 部署](docs/HA_NAS_SETUP.md) · [PC 和 Linux 部署](docs/HA_PC_SETUP.md) · [米家接入](docs/XIAOMI_HOME_SETUP.md)
+HTTP 仅在用户为本次会话确认且目标为可信局域网的私有 IPv4 地址时启用，令牌会以明文穿过该连接。HTTP 令牌仅限本次使用。HTTPS 可在设置的「管理连接」中主动记住两组地址和令牌，启动时自动连接上次成功选用的已保存服务器。凭据区未承诺静态加密。大万退出后结束监控，断线期间不接受控制。 [使用指南](docs/USER_GUIDE.md) · [NAS 部署](docs/HA_NAS_SETUP.md) · [PC 和 Linux 部署](docs/HA_PC_SETUP.md) · [米家接入](docs/XIAOMI_HOME_SETUP.md)
 
 ## 路线图
 

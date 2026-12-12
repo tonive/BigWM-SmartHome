@@ -28,6 +28,11 @@ static char room_name[HA_ENTITY_LIMIT][64];
 
 #include "ws_protocol.inc"
 
+void live_refresh_rooms(void) {
+    // Keep the last complete display until each registry responds.
+    if (!registry_received) registry_command = 2;
+}
+
 void live_reset_rooms(unsigned entities) {
     area_count = 0;
     sources_ready = 0;
@@ -78,7 +83,15 @@ static int registry_key(struct json_span item, const char *key, char *out, unsig
 static void read_registry(unsigned command, struct json_span result, const ha_entity *entities, unsigned count) {
     struct json_span array = command == 2 ? member(result, "entities") : result;
     if (!array.length || array.bytes[0] != '[') return;
-    if (command == 2) sources_ready = updated = 1;
+    if (command == 2) {
+        wipe(source, sizeof(source));
+        wipe(entity_area, sizeof(entity_area));
+        wipe(entity_device, sizeof(entity_device));
+        sources_ready = updated = 1;
+    } else if (command == 4) {
+        area_count = 0;
+        wipe(room_name, sizeof(room_name));
+    }
     ++array.bytes;
     --array.length;
     for (struct json_span item = next_item(&array); item.length; item = next_item(&array)) {

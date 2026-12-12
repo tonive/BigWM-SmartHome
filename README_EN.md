@@ -35,7 +35,7 @@ For Xiaomi Home devices, install Xiaomi's integration in Home Assistant, authori
 2. Create a Home Assistant long-lived access token using a dedicated non-admin account. Enter the address, port, and token in the app and test the connection.
 3. Configure favorites and available controls. To disconnect, clear the local credential and revoke the token in the Home Assistant profile.
 
-Plain HTTP exposes the token in transit. It is restricted to private IPv4 addresses and requires confirmation for each session. Tokens are stored in session memory. Monitoring ends when the app exits, and controls are unavailable while disconnected. [User guide](docs/USER_GUIDE.md)
+Plain HTTP exposes the token in transit. It is restricted to private IPv4 addresses and requires confirmation for each session. HTTP tokens are session-only. For HTTPS, optionally save up to two server and token pairs in OneOS app-specific secret storage. Startup reconnects to the last successfully selected saved profile. Encryption at rest is unconfirmed. Monitoring ends when the app exits, and controls are unavailable while disconnected. [User guide](docs/USER_GUIDE.md)
 
 ## Roadmap
 

@@ -49,6 +49,15 @@ int main(void) {
     assert(!strcmp(live_area_id(0), live_area_key(1)));
     assert(!registry_command && !registry_received && live_same_device(0, 1));
     assert(!strcmp(live_room(0), "Living") && !strcmp(live_room(1), "Office"));
+    live_refresh_rooms();
+    assert(registry_command == 2 && live_area_count() == 2);
+    assert(!strcmp(live_room(0), "Living") && !strcmp(live_xiaomi_source(0), "Xiaomi Home"));
+    registry_received = 2;
+    feed("{\"id\":2,\"type\":\"result\",\"success\":true,\"result\":{\"entities\":[]}}", entities);
+    assert(!live_xiaomi_source(0)[0] && !strcmp(live_room(0), "Living"));
+    registry_received = 4;
+    feed("{\"id\":4,\"type\":\"result\",\"success\":true,\"result\":[]}", entities);
+    assert(!live_area_count() && !live_room(0)[0]);
     live_reset_rooms(2);
     registry_received = 2;
     feed("{\"id\":2,\"type\":\"result\",\"success\":false,\"error\":{\"code\":\"unauthorized\"}}", entities);

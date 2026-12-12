@@ -14,6 +14,7 @@ int live_tick(const dawan_streaming_host *stream, const char *endpoint, const ch
 int live_active(void);
 int live_ready(void);
 void live_clear(void);
+void live_refresh_rooms(void);
 void live_reset_rooms(unsigned entities);
 const char *live_xiaomi_source(unsigned entity);
 int live_sources_ready(void);
