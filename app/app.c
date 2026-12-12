@@ -168,22 +168,65 @@ static void status(const char *message) {
     dirty = 1;
 }
 
-static void label(int x, int y, int width, int height, int size, const char *text, unsigned action) {
+enum button_style { BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_OPTION, BUTTON_SELECTED,
+                    BUTTON_DANGER, BUTTON_DISABLED, BUTTON_WAITING, BUTTON_VERIFIED };
+
+static void style_button(dawan_ui_node *node, enum button_style style) {
+    static const struct {
+        uint32_t background, foreground, border;
+        uint8_t border_width, radius;
+    } palette[] = {
+        [BUTTON_PRIMARY]   = {0x38bdf8, 0x0b1117, 0x38bdf8, 0, 10},
+        [BUTTON_SECONDARY] = {0x223040, 0xf1f5f9, 0x33475b, 1, 10},
+        [BUTTON_OPTION]    = {0x18212b, 0xcbd5e1, 0x33475b, 1, 8},
+        [BUTTON_SELECTED]  = {0x16324a, 0x38bdf8, 0x38bdf8, 2, 8},
+        [BUTTON_DANGER]    = {0xdc2626, 0xffffff, 0xf87171, 1, 10},
+        [BUTTON_DISABLED]  = {0x141b22, 0x64748b, 0x24303d, 1, 10},
+        [BUTTON_WAITING]   = {0x1e293b, 0x94a3b8, 0x38bdf8, 1, 10},
+        [BUTTON_VERIFIED]  = {0x12352c, 0x34d399, 0x10b981, 2, 10},
+    };
+    node->background = palette[style].background;
+    node->foreground = palette[style].foreground;
+    node->border = palette[style].border;
+    node->border_width = palette[style].border_width;
+    node->radius = palette[style].radius;
+}
+
+static dawan_ui_node *text_node(int x, int y, int width, int height, int size, const char *text) {
     dawan_ui_node *n = &nodes[node_count++];
     wipe(n, sizeof(*n));
     n->size = sizeof(*n);
     n->kind = DAWAN_LABEL;
     n->x = x; n->y = y; n->width = width; n->height = height;
     n->pixels = size; n->opacity = 255; n->foreground = 0xf1f5f9;
-    if (action) {
-        n->action = action;
-        n->flags = DAWAN_CLICKABLE;
-        n->background = 0x222e3c;
-        n->radius = 5;
-    } else {
-        n->background = 0x0f141a;
-    }
+    n->background = 0x0f141a;
     copy(n->text, text);
+    return n;
+}
+
+static dawan_ui_node *button(int x, int y, int width, int height, int size, const char *text,
+                             unsigned action, enum button_style style) {
+    dawan_ui_node *box = text_node(x, y, width, height, 0, "");
+    box->kind = DAWAN_BOX;
+    box->action = action;
+    box->flags = action ? DAWAN_CLICKABLE : 0;
+    style_button(box, style);
+    if (action >= KEY_BASE && action < KEY_BASE + sizeof(keys) - 1) box->radius = 6;
+
+    // OneOS anchors a label's glyphs near its top, so center a shorter caption inside the hit area.
+    int caption_height = size + 12;
+    if (caption_height > height - 4) caption_height = height - 4;
+    dawan_ui_node *caption = text_node(x + 5, y + (height - caption_height) / 2,
+                                      width - 10, caption_height, size, text);
+    caption->align = 1;
+    caption->background = box->background;
+    caption->foreground = box->foreground;
+    return box;
+}
+
+static void label(int x, int y, int width, int height, int size, const char *text, unsigned action) {
+    if (action) button(x, y, width, height, size, text, action, BUTTON_SECONDARY);
+    else text_node(x, y, width, height, size, text);
 }
 
 static void panel(int x, int y, int width, int height, uint32_t color) {
@@ -403,7 +446,8 @@ static void render_search(void) {
         panel(16, y, 416, 58, 0x18212b);
         card_label(27, y + 9, 267, 38, 20, entity->name[0] ? entity->name : entity->id, 0, 0x18212b, 0xf1f5f9);
         unsigned control = active == IDLE && next == IDLE && state_current() && control_allowed(entity) ? ENTITY_BASE + i : 0;
-        card_label(302, y + 7, 118, 44, 18, entity_state_label(entity), control, 0x18212b, 0x94a3b8);
+        if (control) button(302, y + 7, 118, 44, 18, entity_state_label(entity), control, BUTTON_OPTION);
+        else card_label(302, y + 7, 118, 44, 18, entity_state_label(entity), 0, 0x18212b, 0x94a3b8);
     }
     if (!shown) label(26, 165, 395, 42, 20, "未找到设备", 0);
     for (unsigned i = 0; search_keys[i]; ++i) {
@@ -436,11 +480,14 @@ static void render_control_result(void) {
     card_label(124, 192, 552, 44, 22, control_target, 0, surface, 0xf1f5f9);
     if (feedback == CONTROL_UNKNOWN)
         card_label(124, 246, 552, 38, 18, "请先查看当前状态。应用不会自动重发指令。", 0, surface, 0x94a3b8);
-    if (feedback != CONTROL_PENDING) label(260, 344, 280, 68, 22, "返回设备列表", DISMISS_RESULT);
+    if (feedback != CONTROL_PENDING)
+        button(260, 344, 280, 68, 22, "返回设备列表", DISMISS_RESULT,
+               feedback == CONTROL_VERIFIED ? BUTTON_VERIFIED : BUTTON_SECONDARY);
     else if (cover_command && cover_command != HA_COVER_STOP && selected >= 0 &&
              next == VERIFY_STATE && active == IDLE && ha_cover_moving(&entities[selected]) &&
              (entities[selected].cover_features & HA_COVER_STOP))
-        label(260, 344, 280, 68, 22, "改为停止窗帘", COVER_STOP_WHILE_MOVING);
+        button(260, 344, 280, 68, 22, "改为停止窗帘", COVER_STOP_WHILE_MOVING, BUTTON_DANGER);
+    else button(260, 344, 280, 68, 22, "执行中", 0, BUTTON_WAITING);
 }
 
 static void render_cover_confirmation(const ha_entity *entity) {
@@ -462,23 +509,21 @@ static void render_cover_confirmation(const ha_entity *entity) {
         unsigned operation = operations[i];
         if (!(entity->cover_features & operation)) continue;
         int available = operation != HA_COVER_STOP || ha_cover_moving(entity);
-        label(124 + (int)i * 185, 210, 170, 45, 20, labels[i], available ? COVER_OPEN + i : 0);
-        if (available && cover_command == operation) nodes[node_count - 1].background = 0x1d3549;
+        dawan_ui_node *stop = button(124 + (int)i * 185, 210, 170, 46, 20, labels[i], available ? COVER_OPEN + i : 0,
+                                    !available ? BUTTON_DISABLED : cover_command == operation ? BUTTON_SELECTED : BUTTON_OPTION);
+        if (available && operation == HA_COVER_STOP && cover_command != operation)
+            stop->border = 0xf59e0b;
     }
     if (entity->cover_features & HA_COVER_POSITION) {
         for (unsigned i = 0; i < 4; ++i) {
-            label(124 + (int)i * 140, 266, 126, 44, 19, brightness_labels[i], LEVEL_BASE + i);
-            if (cover_command == HA_COVER_POSITION && cover_position == brightness_presets[i])
-                nodes[node_count - 1].background = 0x1d3549;
+            button(124 + (int)i * 140, 266, 126, 44, 19, brightness_labels[i], LEVEL_BASE + i,
+                   cover_command == HA_COVER_POSITION && cover_position == brightness_presets[i] ? BUTTON_SELECTED : BUTTON_OPTION);
         }
     }
     card_label(124, 315, 552, 26, 18, selected_action, 0, surface, 0x94a3b8);
     label(124, 353, 264, 59, 22, "取消", CANCEL_CONTROL);
-    label(412, 353, 264, 59, 22, "确认", cover_command ? CONFIRM_CONTROL : 0);
-    if (cover_command) {
-        nodes[node_count - 1].background = 0x38bdf8;
-        nodes[node_count - 1].foreground = 0x0f141a;
-    }
+    button(412, 353, 264, 59, 22, "确认", cover_command ? CONFIRM_CONTROL : 0,
+           cover_command ? BUTTON_PRIMARY : BUTTON_DISABLED);
 }
 
 static void render_climate_confirmation(const ha_entity *entity) {
@@ -518,9 +563,9 @@ static void render_climate_confirmation(const ha_entity *entity) {
         for (unsigned row = 0; row < CLIMATE_FAN_PAGE_SIZE && climate_fan_first + row < entity->climate_fan_count; ++row) {
             unsigned i = climate_fan_first + row;
             ha_climate_fan_name(entity->climate_fan_modes[i], name);
-            label(124 + (int)(row % 2) * 288, 242 + (int)(row / 2) * 48, 264, 43, 19, name, CLIMATE_FAN_BASE + i);
-            if (climate_change == CLIMATE_FAN && same(climate_fan_choice, entity->climate_fan_modes[i]))
-                nodes[node_count - 1].background = 0x1d3549;
+            button(124 + (int)(row % 2) * 288, 242 + (int)(row / 2) * 48, 264, 44, 19, name, CLIMATE_FAN_BASE + i,
+                   climate_change == CLIMATE_FAN && same(climate_fan_choice, entity->climate_fan_modes[i]) ?
+                   BUTTON_SELECTED : BUTTON_OPTION);
         }
         ha_climate_fan_name(climate_fan_choice, name);
         if (climate_change == CLIMATE_FAN) copy(copy(change, "将设置风速 "), name);
@@ -528,8 +573,10 @@ static void render_climate_confirmation(const ha_entity *entity) {
     } else {
         int target = climate_change == CLIMATE_TEMPERATURE ? climate_value : entity->climate_target;
         if (ha_climate_temperature_available(entity)) {
-            if (target - entity->climate_step >= entity->climate_min) label(124, 194, 123, 44, 20, "降低温度", CLIMATE_DOWN);
-            if (target + entity->climate_step <= entity->climate_max) label(255, 194, 123, 44, 20, "提高温度", CLIMATE_UP);
+            unsigned down = target - entity->climate_step >= entity->climate_min ? CLIMATE_DOWN : 0;
+            unsigned up = target + entity->climate_step <= entity->climate_max ? CLIMATE_UP : 0;
+            button(124, 194, 123, 44, 20, "降温", down, down ? BUTTON_OPTION : BUTTON_DISABLED);
+            button(255, 194, 123, 44, 20, "升温", up, up ? BUTTON_OPTION : BUTTON_DISABLED);
         }
         if (entity->climate_fan_count && !same(entity->state, "off"))
             label(549, 194, 127, 44, 20, "风速设置", CLIMATE_FAN_OPEN);
@@ -538,20 +585,17 @@ static void render_climate_confirmation(const ha_entity *entity) {
         unsigned visible = 0;
         for (unsigned i = 0; i < HA_CLIMATE_MODE_COUNT; ++i) {
             if (!(entity->climate_modes & (1u << i))) continue;
-            label(124 + (int)(visible % 4) * 140, 242 + (int)(visible / 4) * 48, 126, 43, 19,
-                  climate_labels[i], CLIMATE_MODE_BASE + i);
-            if (climate_change == CLIMATE_MODE && climate_mode == i) nodes[node_count - 1].background = 0x1d3549;
+            button(124 + (int)(visible % 4) * 140, 242 + (int)(visible / 4) * 48, 126, 44, 19,
+                   climate_labels[i], CLIMATE_MODE_BASE + i,
+                   climate_change == CLIMATE_MODE && climate_mode == i ? BUTTON_SELECTED : BUTTON_OPTION);
             ++visible;
         }
     }
     card_label(124, 161, 552, 32, 19, data, 0, surface, 0x94a3b8);
     card_label(124, 338, 552, 24, 18, change, 0, surface, 0x94a3b8);
     label(124, 367, 264, 48, 21, "取消", CANCEL_CONTROL);
-    label(412, 367, 264, 48, 21, "确认", climate_change ? CONFIRM_CONTROL : 0);
-    if (climate_change) {
-        nodes[node_count - 1].background = 0x38bdf8;
-        nodes[node_count - 1].foreground = 0x0f141a;
-    }
+    button(412, 367, 264, 48, 21, "确认", climate_change ? CONFIRM_CONTROL : 0,
+           climate_change ? BUTTON_PRIMARY : BUTTON_DISABLED);
 }
 
 static void render_appliance_confirmation(const ha_entity *entity) {
@@ -562,8 +606,8 @@ static void render_appliance_confirmation(const ha_entity *entity) {
         card_label(124, 161, 552, 32, 19, entity_state_label(entity), 0, surface, 0x94a3b8);
         for (unsigned i = 0; i < sizeof(vacuum_features) / sizeof(vacuum_features[0]); ++i) {
             if (!permits_vacuum(entity, i + 1)) continue;
-            label(124 + (int)(i % 2) * 288, 206 + (int)(i / 2) * 54, 264, 46, 20, vacuum_labels[i], VACUUM_BASE + i);
-            if (vacuum_command == i + 1) nodes[node_count - 1].background = 0x1d3549;
+            button(124 + (int)(i % 2) * 288, 206 + (int)(i / 2) * 54, 264, 46, 20, vacuum_labels[i], VACUUM_BASE + i,
+                   vacuum_command == i + 1 ? BUTTON_SELECTED : BUTTON_OPTION);
         }
         card_label(124, 324, 552, 36, 19, vacuum_command ? vacuum_labels[vacuum_command - 1] : "请选择清扫操作",
                    0, surface, 0x94a3b8);
@@ -588,11 +632,7 @@ static void render_appliance_confirmation(const ha_entity *entity) {
     }
     label(124, 367, 264, 48, 21, "取消", CANCEL_CONTROL);
     unsigned confirm = !ha_is_vacuum(entity) || vacuum_command ? CONFIRM_CONTROL : 0;
-    label(412, 367, 264, 48, 21, "确认", confirm);
-    if (confirm) {
-        nodes[node_count - 1].background = 0x38bdf8;
-        nodes[node_count - 1].foreground = 0x0f141a;
-    }
+    button(412, 367, 264, 48, 21, "确认", confirm, confirm ? BUTTON_PRIMARY : BUTTON_DISABLED);
 }
 
 static void render_dashboard(void) {
@@ -679,8 +719,8 @@ static void render_dashboard(void) {
         int light_settings = entity->min_kelvin || entity->supports_rgb;
         card_label(124, 233, oscillation_control || light_settings ? 270 : 552, 38, 18, current, 0, 0x18212b, 0x94a3b8);
         if (oscillation_control) {
-            label(416, 230, 260, 44, 20, entity->oscillating ? "选择关闭摇头" : "选择开启摇头", OSCILLATION);
-            if (requested_oscillation >= 0) nodes[node_count - 1].background = 0x1d3549;
+            button(416, 230, 260, 44, 20, entity->oscillating ? "选择关闭摇头" : "选择开启摇头", OSCILLATION,
+                   requested_oscillation >= 0 ? BUTTON_SELECTED : BUTTON_OPTION);
         }
         if (light_settings) {
             const char *tab = light_setting == LIGHT_KELVIN ? "色温 · 切换选项" :
@@ -709,24 +749,24 @@ static void render_dashboard(void) {
                 chosen = value == requested_level;
             }
             int x = 124 + (int)i * 140;
-            label(x, 283, 126, 50, 20, option, LEVEL_BASE + i);
-            if (chosen) nodes[node_count - 1].background = 0x1d3549;
-            if (light_setting == LIGHT_COLOR) panel(x + 88, 290, 28, 12, colors[i]);
+            button(x, 283, 126, 50, 20, option, LEVEL_BASE + i, chosen ? BUTTON_SELECTED : BUTTON_OPTION);
+            if (light_setting == LIGHT_COLOR) panel(x + 99, 303, 16, 10, colors[i]);
         }
         label(124, 344, 264, 68, 22, "取消", CANCEL_CONTROL);
-        label(412, 344, 264, 68, 22, requested_scene ? "确认触发" : requested_oscillation >= 0 ? "确认摇头" :
+        button(412, 344, 264, 68, 22, requested_scene ? "确认触发" : requested_oscillation >= 0 ? "确认摇头" :
               requested_kelvin ? "确认色温" : requested_color ? "确认颜色" :
               requested_level ? (requested_fan ? "确认风速" : "确认亮度") :
-              requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL);
-        nodes[node_count - 1].background = 0x38bdf8;
-        nodes[node_count - 1].foreground = 0x0f141a;
+              requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL, BUTTON_PRIMARY);
         return;
     }
     label(16, 88, 130, 44, 18, "连接设置", SETTINGS);
     label(156, 88, 124, 44, 18, online ? "刷新" : "立即重连", REFRESH);
-    label(290, 88, 150, 44, 18, favorites_only ? "全部设备" : "我的收藏", SHOW_FAVORITES);
-    label(450, 88, 154, 44, 18, query[0] ? "编辑搜索" : "搜索设备", SEARCH);
-    label(614, 88, 170, 44, 18, show_hidden ? "隐藏设备" : show_environment ? "环境与能耗" : "首页设置", HOME_OPTIONS);
+    button(290, 88, 150, 44, 18, favorites_only ? "全部设备" : "我的收藏", SHOW_FAVORITES,
+           favorites_only ? BUTTON_SELECTED : BUTTON_SECONDARY);
+    button(450, 88, 154, 44, 18, query[0] ? "编辑搜索" : "搜索设备", SEARCH,
+           query[0] ? BUTTON_SELECTED : BUTTON_SECONDARY);
+    button(614, 88, 170, 44, 18, show_hidden ? "隐藏设备" : show_environment ? "环境与能耗" : "首页设置", HOME_OPTIONS,
+           show_hidden || show_environment ? BUTTON_SELECTED : BUTTON_SECONDARY);
     unsigned visible = 0, skip = first, total = rendered_count();
     if (!total) {
         if (active == READ_LIST || next == READ_LIST) {
@@ -757,10 +797,12 @@ static void render_dashboard(void) {
         char reading[56];
         char *end = copy(reading, entity_state_label(entity));
         if (entity->unit[0] && !unavailable) copy(copy(end, " "), entity->unit);
-        card_label(x + 12, y + 65, 135, 46, 18, reading, control, surface,
-                   !online || unavailable ? 0x94a3b8 : on ? 0x22c55e : 0xf1f5f9);
-        label(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "已收藏" : "收藏",
-              favorites_ready && active == IDLE && next == IDLE ? FAVORITE_BASE + i : 0);
+        if (control) button(x + 12, y + 65, 135, 46, 18, reading, control, on ? BUTTON_SELECTED : BUTTON_OPTION);
+        else card_label(x + 12, y + 65, 135, 46, 18, reading, 0, surface,
+                        !online || unavailable ? 0x94a3b8 : 0xf1f5f9);
+        unsigned star = favorites_ready && active == IDLE && next == IDLE ? FAVORITE_BASE + i : 0;
+        button(x + 157, y + 65, 78, 46, 18, favorite >= 0 ? "已收藏" : "收藏",
+               star, !star ? BUTTON_DISABLED : favorite >= 0 ? BUTTON_SELECTED : BUTTON_OPTION);
     }
     if (first) label(16, 414, 160, 50, 18, "上一页", PREVIOUS);
     if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "下一页", NEXT);
@@ -789,13 +831,13 @@ static void render(const dawan_app_host *host) {
         label(20, 53, 760, 32, 18, freshness, 0);
     } else label(20, 53, 760, 32, 18, notice, 0);
     if (page == SETUP) {
-        label(20, 86, 174, 34, 19, "服务器地址", EDIT_ENDPOINT);
-        label(204, 86, 159, 34, 19, "访问令牌", EDIT_TOKEN);
+        button(20, 86, 174, 34, 19, "服务器地址", EDIT_ENDPOINT, edit_token ? BUTTON_SECONDARY : BUTTON_SELECTED);
+        button(204, 86, 159, 34, 19, "访问令牌", EDIT_TOKEN, edit_token ? BUTTON_SELECTED : BUTTON_SECONDARY);
         if (next == IDLE && active == IDLE && endpoint[0]) label(377, 86, 139, 34, 19, "解除绑定", FORGET_PROFILE);
         if (next == IDLE && active == IDLE) label(530, 86, 248, 34, 19, "从电脑配置", PAIR_FROM_PC);
         label(20, 126, 760, 33, 19, edit_token ? (authorization[7] ? "令牌已输入（隐藏）" : "请输入令牌（隐藏）") : endpoint, 0);
         keyboard();
-        if (next == IDLE && active == IDLE) label(550, 429, 228, 37, 19, "连接", CONNECT);
+        if (next == IDLE && active == IDLE) button(550, 429, 228, 37, 19, "连接", CONNECT, BUTTON_PRIMARY);
         if (next == IDLE && active == IDLE && authorization[7]) label(395, 429, 140, 37, 19, "清除令牌", CLEAR_TOKEN);
         if (forget_confirm || http_confirm) {
             node_count = 3;
@@ -805,7 +847,8 @@ static void render(const dawan_app_host *host) {
             card_label(124, 205, 552, 38, 19, forget_confirm ? "将清除本机地址、令牌和首页设置。" :
                        "HTTP 会明文传输令牌。仅在可信局域网继续。", 0, 0x18212b, 0x94a3b8);
             label(124, 348, 264, 57, 21, "取消", DETAIL_BACK);
-            label(412, 348, 264, 57, 21, forget_confirm ? "确认解除" : "本次允许 HTTP", forget_confirm ? CONFIRM_FORGET : CONFIRM_HTTP);
+            button(412, 348, 264, 57, 21, forget_confirm ? "确认解除" : "本次允许 HTTP",
+                   forget_confirm ? CONFIRM_FORGET : CONFIRM_HTTP, BUTTON_DANGER);
         }
     } else if (page == PAIRING) {
         if (pair_show_frame(nodes + node_count)) node_count += PAIR_TILE_COUNT;

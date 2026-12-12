@@ -125,6 +125,14 @@ int main(void) {
     }
     assert(card_found);
 
+    node_count = 0;
+    button(412, 367, 264, 48, 21, "确认", CONFIRM_CONTROL, BUTTON_PRIMARY);
+    button(124, 194, 123, 44, 20, "降温", 0, BUTTON_DISABLED);
+    assert(node_count == 4 && nodes[1].align == 1 && nodes[3].align == 1);
+    assert(nodes[0].kind == DAWAN_BOX && nodes[0].background == 0x38bdf8 && (nodes[0].flags & DAWAN_CLICKABLE));
+    assert(nodes[1].kind == DAWAN_LABEL && !nodes[1].action && nodes[1].y > nodes[0].y);
+    assert(nodes[2].background == 0x141b22 && !nodes[2].action && !(nodes[2].flags & DAWAN_CLICKABLE));
+
     copy(entities[0].name, "Fixture Relay");
     copy(query, "RELAY");
     assert(rendered_count() == 1);
