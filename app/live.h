@@ -5,6 +5,9 @@
 #include "ha.h"
 
 enum { LIVE_WAITING, LIVE_UPDATED, LIVE_STOPPED, LIVE_FALLBACK, LIVE_BLOCKED };
+int live_catalog_start(const dawan_streaming_host *stream, const char *endpoint, uint64_t now,
+                       uint64_t *job_id, ha_entity *target);
+int live_catalog_result(unsigned *count, int *limited);
 int live_start(const dawan_streaming_host *stream, const char *endpoint, uint64_t now, uint64_t *job_id);
 int live_tick(const dawan_streaming_host *stream, const char *endpoint, const char *token,
               ha_entity *entities, unsigned count, uint64_t now, int stop);

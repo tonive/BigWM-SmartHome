@@ -15,7 +15,7 @@ enum operation { IDLE, HOST_INFO, LOAD_ENDPOINT, SAVE_ENDPOINT, LOAD_FAVORITES, 
 enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS, REFRESH,
               PREVIOUS, NEXT, SHOW_FAVORITES, CONFIRM_CONTROL, CANCEL_CONTROL, PAIR_FROM_PC, PAIR_CANCEL,
               SEARCH, SEARCH_DONE, NEXT_CATEGORY, CLEAR_FILTERS, DISMISS_RESULT,
-              KEY_BASE = 50, ENTITY_BASE = 150, FAVORITE_BASE = 230, LEVEL_BASE = 310, OSCILLATION = 314,
+              KEY_BASE = 50, ENTITY_BASE = 1000, FAVORITE_BASE = ENTITY_BASE + HA_ENTITY_LIMIT, LEVEL_BASE = 310, OSCILLATION = 314,
               LIGHT_SETTING = 315, COVER_OPEN = 320, COVER_CLOSE, COVER_STOP, COVER_STOP_WHILE_MOVING,
               CLIMATE_DOWN, CLIMATE_UP, CLIMATE_FAN_OPEN, CLIMATE_FAN_BACK,
               CLIMATE_FAN_PREV, CLIMATE_FAN_NEXT, CLIMATE_MODE_BASE = 340, CLIMATE_FAN_BASE = 350,
@@ -23,7 +23,8 @@ enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS
               HUMIDITY_DOWN, HUMIDITY_UP, HUMIDITY_POWER, VACUUM_BASE = 380,
               HOME_OPTIONS = 390, SHOW_ENVIRONMENT, SHOW_HIDDEN, REFRESH_INTERVAL, DEFAULT_HOME, NEXT_ROOM,
               DETAIL_BACK, DETAIL_HIDE, DETAIL_UP, DETAIL_DOWN, CLEAR_TOKEN, FORGET_PROFILE, CONFIRM_FORGET,
-              CONFIRM_HTTP, RETURN_HOME, CHANGE_CONNECTION, ROOM_PREV, ROOM_NEXT, ROOM_UNKNOWN, DETAIL_BASE = 420, ROOM_BASE = 500, XIAOMI = 570, TYPE_MENU, TYPE_BACK, TYPE_BASE = 580 };
+              CONFIRM_HTTP, RETURN_HOME, CHANGE_CONNECTION, ROOM_PREV, ROOM_NEXT, ROOM_UNKNOWN, XIAOMI, TYPE_MENU, TYPE_BACK, TYPE_BASE = 580,
+              DETAIL_BASE = FAVORITE_BASE + HA_ENTITY_LIMIT, ROOM_BASE = DETAIL_BASE + HA_ENTITY_LIMIT };
 enum { VISIBLE_ROWS = 6 };
 enum { CLIMATE_FAN_PAGE_SIZE = 4 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
@@ -58,6 +59,7 @@ static int show_hidden, show_environment, home_options, home_favorites, detail =
 static int http_confirm, http_session;
 static char room_filter[64];
 static unsigned room_first;
+static int large_catalog, reading_catalog, draining_stream;
 static int xiaomi_only, type_menu;
 static int room_browser, unknown_room, connection_prompt;
 static uint64_t latest_sync;
@@ -961,7 +963,7 @@ static void render(const dawan_app_host *host) {
                 if (same(room_filter, live_area_key(i))) title = live_area_name(i);
         } else if (favorites_only) title = "我的收藏";
         else if (query[0] || category) title = "筛选结果";
-        else if (limited) title = "全部设备 · 已载入 64 项";
+        else if (limited) title = "全部设备 · 已载入 512 项";
     }
     label(16, 13, 428, 35, 28, title, 0);
     char freshness[112];
@@ -1257,6 +1259,31 @@ static void submit(const dawan_app_host *host) {
     }
 }
 
+static void publish_catalog(unsigned parsed, int partial) {
+    int catalog_changed = count != parsed;
+    for (unsigned i = 0; !catalog_changed && i < parsed; ++i)
+        catalog_changed = !same(entities[i].id, staging[i].id);
+    if (catalog_changed || !catalog_at || now >= catalog_at) {
+        live_reset_rooms(parsed);
+        if (catalog_changed) {
+            detail = -1;
+            first = 0;
+        }
+    }
+    memcpy(entities, staging, parsed * sizeof(*entities));
+    count = parsed;
+    limited = partial;
+    if (first >= rendered_count()) first = 0;
+    page = DASHBOARD;
+    online = 1;
+    failures = 0;
+    latest_sync = now;
+    refresh_at = now + refresh_ms[refresh_preference];
+    catalog_at = now + 120000;
+    if (save_endpoint) { next = SAVE_ENDPOINT; save_endpoint = 0; }
+    if (now >= control_note_until) status(http_session ? "已连接 · HTTP 明文" : "已连接 · HTTPS");
+}
+
 static void poll(const dawan_app_host *host) {
     dawan_result result = {.size = sizeof(result)};
     const uint64_t instance = host->ui.base.instance;
@@ -1347,28 +1374,11 @@ static void poll(const dawan_app_host *host) {
         unsigned parsed;
         int partial;
         if (valid && result.status == 200 && ha_read_entities(response, result.bytes, staging, &parsed, &partial)) {
-            int catalog_changed = count != parsed;
-            for (unsigned i = 0; !catalog_changed && i < parsed; ++i)
-                catalog_changed = !same(entities[i].id, staging[i].id);
-            if (catalog_changed || !catalog_at || now >= catalog_at) {
-                live_reset_rooms(parsed);
-                if (catalog_changed) {
-                    detail = -1;
-                    first = 0;
-                }
-            }
-            memcpy(entities, staging, parsed * sizeof(*entities));
-            count = parsed;
-            limited = partial;
-            if (first >= rendered_count()) first = 0;
-            page = DASHBOARD;
-            online = 1;
-            failures = 0;
-            latest_sync = now;
-            refresh_at = now + refresh_ms[refresh_preference];
-            catalog_at = now + 120000;
-            if (save_endpoint) { next = SAVE_ENDPOINT; save_endpoint = 0; }
-            if (now >= control_note_until) status(http_session ? "已连接 · HTTP 明文" : "已连接 · HTTPS");
+            publish_catalog(parsed, partial);
+        } else if (!http_session && (!valid || result.status == 200)) {
+            large_catalog = 1;
+            next = READ_LIST;
+            status("正在通过安全连接读取完整设备列表…");
         } else {
             offline(result.bytes >= sizeof(response) ? "HA reply exceeds 64 KiB. Controls paused." :
                     "Entity read failed. Controls paused.");
@@ -1505,6 +1515,7 @@ static void poll(const dawan_app_host *host) {
 static void connect_to_ha(void) {
     static const char prefix[] = "Bearer ";
     for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
+    large_catalog = reading_catalog = 0;
     all_devices();
     page = DASHBOARD;
     count = first = failures = favorite_count = hidden_count = refresh_preference = 0;
@@ -1537,7 +1548,7 @@ static void edit_field(char *field, unsigned capacity, unsigned action) {
 }
 
 static void handle(const dawan_streaming_host *stream, unsigned action) {
-    if (!action) return;
+    if (!action || draining_stream || reading_catalog) return;
     if (page == PAIRING) {
         if (action == PAIR_CANCEL) pair_cancel();
         return;
@@ -1921,6 +1932,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         return host->retire_ui(base->instance);
     }
     if (event == DAWAN_START) {
+        large_catalog = reading_catalog = draining_stream = 0;
         revision = 0; job_id = 0; page = STARTING; active = IDLE; next = HOST_INFO;
         selected = -1; online = 0; count = first = favorite_count = failures = 0;
         hidden_count = refresh_preference = 0;
@@ -2000,12 +2012,28 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
             next = READ_LIST;
         }
     }
+    if (draining_stream) {
+        if (host->jobs->drained(base->instance, base->instance) != DAWAN_OK) {
+            if (dirty) render(host);
+            return DAWAN_OK;
+        }
+        draining_stream = 0;
+        refresh_at = now;
+    }
     if (page == DASHBOARD && active == IDLE) {
         if (live_active()) {
             if (!settings_pending && next == IDLE && live_ready() && now >= catalog_at && selected < 0) next = READ_LIST;
             int was_ready = live_ready();
             int result = live_tick(stream, endpoint, authorization + 7, entities, count, now, next != IDLE || settings_pending);
-            if (result == LIVE_UPDATED) {
+            if (reading_catalog && !live_active() && result != LIVE_BLOCKED) {
+                reading_catalog = 0;
+                unsigned parsed;
+                int partial;
+                if (result == LIVE_STOPPED && live_catalog_result(&parsed, &partial)) {
+                    publish_catalog(parsed, partial);
+                    report(base, 7912, "WebSocket catalog loaded");
+                } else offline("设备列表获取失败，稍后重试。");
+            } else if (result == LIVE_UPDATED) {
                 if (live_ready()) latest_sync = now;
                 if (!was_ready && live_ready()) {
                     if (now >= control_note_until) status("已连接，实时更新");
@@ -2016,9 +2044,10 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
                 next = IDLE;
                 online = 0;
                 selected = -1;
-                page = STARTING;
-                wipe(authorization, sizeof(authorization));
-                status("Connection did not close. Reopen BigWM Smart Home.");
+                reading_catalog = 0;
+                host->jobs->cancel(base->instance, base->instance);
+                draining_stream = 1;
+                offline("正在释放旧连接，完成后自动重连…");
             } else if (result == LIVE_FALLBACK) {
                 if (next != SAVE_FAVORITES && next != VERIFY_FAVORITES) next = IDLE;
                 offline("实时连接已断开，正在通过 HTTPS 重连…");
@@ -2035,7 +2064,14 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
             }
         }
     }
-    if (active == IDLE && !live_active()) submit(host);
+    if (active == IDLE && !live_active() && !draining_stream) {
+        if (next == READ_LIST && large_catalog && !http_session) {
+            next = IDLE;
+            status("正在读取完整设备列表…");
+            reading_catalog = live_catalog_start(stream, endpoint, now, &job_id, staging);
+            if (!reading_catalog) offline("暂时无法读取设备列表，稍后重试。");
+        } else submit(host);
+    }
     if (page == DASHBOARD && live_ready() && control_note_until && now >= control_note_until) {
         control_note_until = 0;
         status("已连接，实时更新");

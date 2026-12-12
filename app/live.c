@@ -6,7 +6,10 @@ static enum phase phase;
 static uint64_t id, deadline, heartbeat, heartbeat_deadline;
 static int retire_error, waiting_pong, updated, ready, snapshot;
 static unsigned received;
-static uint8_t incoming[65536], chunk[4096], transmit[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 96];
+static uint8_t incoming[768 * 1024], chunk[4096], transmit[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 96];
+static ha_entity *catalog_target;
+static unsigned catalog_count;
+static int catalog_limited, catalog_complete;
 static char expected_accept[29];
 static struct { char key[48], name[64]; } areas[HA_ENTITY_LIMIT];
 static unsigned area_count;
@@ -140,8 +143,26 @@ static int send_frame(const dawan_streaming_host *stream, uint8_t opcode, const 
 }
 
 static void update_entities(struct json_span block, ha_entity *entities, unsigned count, int delta) {
-    for (unsigned i = 0; i < count; ++i) {
-        struct json_span entry = member(block, entities[i].id);
+    // HA indexes snapshot entries by entity ID. Walk the JSON once even for large snapshots.
+    if (!block.length || block.bytes[0] != '{') return;
+    unsigned cursor = 1;
+    while (cursor < block.length) {
+        while (cursor < block.length && (spaces(block.bytes[cursor]) || block.bytes[cursor] == ',')) ++cursor;
+        if (cursor >= block.length || block.bytes[cursor++] != '"') break;
+        unsigned start = cursor;
+        while (cursor < block.length && block.bytes[cursor] != '"') ++cursor;
+        unsigned size = cursor - start;
+        if (cursor >= block.length) break;
+        ++cursor;
+        while (cursor < block.length && spaces(block.bytes[cursor])) ++cursor;
+        if (cursor >= block.length || block.bytes[cursor++] != ':') break;
+        struct json_span tail = {block.bytes + cursor, block.length - cursor};
+        struct json_span entry = next_item(&tail);
+        if (!entry.length) break;
+        cursor = block.length - tail.length;
+        unsigned i = 0;
+        while (i < count && !equal(block.bytes + start, size, entities[i].id, 0)) ++i;
+        if (i == count) continue;
         if (delta) entry = member(entry, "+");
         struct json_span state = member(entry, "s");
         char replacement[sizeof(entities[i].state)];
@@ -167,7 +188,14 @@ static void handle_message(struct json_span message, uint64_t now, ha_entity *en
         else if (is(type, "\"auth_invalid\"")) retire_error = 1;
     } else if (phase == SUB_WAIT && is(number, "1") && is(type, "\"result\"")) {
         if (!is(member(message, "success"), "true")) retire_error = 1;
-        else {
+        else if (catalog_target) {
+            struct json_span result = member(message, "result");
+            catalog_complete = result.length && ha_read_entities(result.bytes, result.length, catalog_target,
+                                                                  &catalog_count, &catalog_limited);
+            if (!catalog_complete) retire_error = 1;
+            phase = END_FRAME;
+            deadline = now + 3000;
+        } else {
             phase = LIVE;
             heartbeat = now + 10000;
         }
@@ -212,13 +240,22 @@ static void parse(const dawan_streaming_host *stream, uint64_t now, ha_entity *e
     }
     while (received >= 2 && phase >= GREETING && phase <= END_WAIT) {
         unsigned opcode = incoming[0] & 15, size = incoming[1] & 127, offset = 2;
-        if ((incoming[0] & 0xf0) != 0x80 || (incoming[1] & 128) || size == 127 ||
+        if ((incoming[0] & 0xf0) != 0x80 || (incoming[1] & 128) ||
             (opcode != 1 && opcode != 8 && opcode != 9 && opcode != 10) ||
             (opcode >= 8 && size >= 126)) {
             retire_error = 1;
             return;
         }
-        if (size == 126) {
+        if (size == 127) {
+            if (received < 10) return;
+            if (incoming[2] || incoming[3] || incoming[4] || incoming[5] || incoming[6]) {
+                retire_error = 1;
+                return;
+            }
+            size = ((unsigned)incoming[7] << 16) | ((unsigned)incoming[8] << 8) | incoming[9];
+            if (size < 65536) { retire_error = 1; return; }
+            offset = 10;
+        } else if (size == 126) {
             if (received < 4) return;
             size = (unsigned)incoming[2] << 8 | incoming[3];
             offset = 4;
@@ -228,6 +265,7 @@ static void parse(const dawan_streaming_host *stream, uint64_t now, ha_entity *e
         if (opcode == 8) {
             if (phase != END_WAIT) retire_error = 1;
             phase = END_STREAM;
+            deadline = now + 6000;
             received = 0;
             return;
         }
@@ -274,6 +312,7 @@ int live_ready(void) { return ready; }
 
 void live_clear(void) {
     phase = OFF;
+    catalog_target = NULL;
     if (registry_received) registry_command = !retire_error ? registry_received :
         registry_received < 4 ? registry_received + 1 : 0;
     ready = snapshot = updated = retire_error = waiting_pong = 0;
@@ -296,6 +335,23 @@ int live_start(const dawan_streaming_host *stream, const char *endpoint, uint64_
     *job_id = id;
     phase = OPEN;
     deadline = now + 10000;
+    return 1;
+}
+
+int live_catalog_start(const dawan_streaming_host *stream, const char *endpoint, uint64_t now,
+                       uint64_t *job_id, ha_entity *target) {
+    if (!live_start(stream, endpoint, now, job_id)) return 0;
+    catalog_target = target;
+    catalog_complete = 0;
+    deadline = now + 30000;
+    return 1;
+}
+
+int live_catalog_result(unsigned *count, int *limited) {
+    if (!catalog_complete) return 0;
+    *count = catalog_count;
+    *limited = catalog_limited;
+    catalog_complete = 0;
     return 1;
 }
 
@@ -357,6 +413,10 @@ int live_tick(const dawan_streaming_host *stream, const char *endpoint, const ch
     if (phase == AUTH_SEND) {
         rc = send_auth(stream, token);
         if (rc == DAWAN_OK) phase = AUTH_WAIT;
+    } else if (phase == SUB_SEND && catalog_target) {
+        static const char request[] = "{\"id\":1,\"type\":\"get_states\"}";
+        rc = send_frame(stream, 1, (const uint8_t *)request, sizeof(request) - 1);
+        if (rc == DAWAN_OK) phase = SUB_WAIT;
     } else if (phase == SUB_SEND) {
         rc = send_entity_request(stream, "{\"id\":1,\"type\":\"subscribe_entities\",\"entity_ids\":[", entities, count);
         if (rc == DAWAN_OK) phase = SUB_WAIT;

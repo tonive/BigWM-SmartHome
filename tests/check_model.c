@@ -58,7 +58,7 @@ int main(void) {
     assert(read_entity("{\"entity_id\":\"switch.fixture\",\"state\":\"unavailable\"}", &entity));
     assert(!ha_service(&entity));
 
-    char list[8192] = "[";
+    static char list[HA_ENTITY_LIMIT * 80] = "[";
     size_t used = 1;
     for (unsigned i = 0; i <= HA_ENTITY_LIMIT; ++i) {
         int written = snprintf(list + used, sizeof(list) - used,

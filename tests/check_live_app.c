@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 #include "live.c"
 
@@ -62,5 +63,28 @@ int main(void) {
     ready = 1;
     assert(live_tick(&stream, "https://ha.example.test", "synthetic.value.here", entities, 2, 100, 0) == LIVE_FALLBACK);
     assert(!live_active() && !live_ready());
+    // A get_states result split across reads, with a 64-bit WebSocket length.
+    static ha_entity catalog[HA_ENTITY_LIMIT];
+    catalog_target = catalog;
+    phase = SUB_WAIT;
+    char *json = (char *)incoming + 10;
+    unsigned used = sprintf(json, "{\"id\":1,\"type\":\"result\",\"success\":true,\"result\":[");
+    for (unsigned i = 0; i < 400; ++i)
+        used += sprintf(json + used, "%s{\"entity_id\":\"light.room_%u\",\"state\":\"off\",\"attributes\":{\"extra\":\"%0120u\"}}",
+                        i ? "," : "", i, i);
+    used += sprintf(json + used, "]}");
+    assert(used > 65535);
+    incoming[0] = 0x81;
+    incoming[1] = 127;
+    for (unsigned i = 0; i < 4; ++i) incoming[9-i] = used >> (8*i);
+    received = used + 9;
+    parse(&stream, 10, NULL, 0);
+    assert(!catalog_complete && phase == SUB_WAIT);
+    ++received;
+    parse(&stream, 11, NULL, 0);
+    unsigned parsed;
+    int limited;
+    assert(phase == END_FRAME && live_catalog_result(&parsed, &limited));
+    assert(!limited && parsed == 400 && !strcmp(catalog[399].id, "light.room_399"));
     return 0;
 }
