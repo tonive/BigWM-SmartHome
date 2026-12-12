@@ -23,7 +23,7 @@ enum action { EDIT_ENDPOINT = 1, EDIT_TOKEN, BACKSPACE, CLEAR, CONNECT, SETTINGS
               HUMIDITY_DOWN, HUMIDITY_UP, HUMIDITY_POWER, VACUUM_BASE = 380,
               HOME_OPTIONS = 390, SHOW_ENVIRONMENT, SHOW_HIDDEN, REFRESH_INTERVAL, DEFAULT_HOME, NEXT_ROOM,
               DETAIL_BACK, DETAIL_HIDE, DETAIL_UP, DETAIL_DOWN, CLEAR_TOKEN, FORGET_PROFILE, CONFIRM_FORGET,
-              CONFIRM_HTTP, DETAIL_BASE = 420 };
+              CONFIRM_HTTP, RETURN_HOME, CHANGE_CONNECTION, ROOM_PREV, ROOM_NEXT, ROOM_UNKNOWN, DETAIL_BASE = 420, ROOM_BASE = 500 };
 enum { VISIBLE_ROWS = 6 };
 enum { CLIMATE_FAN_PAGE_SIZE = 4 };
 enum control_feedback { CONTROL_NONE, CONTROL_PENDING, CONTROL_VERIFIED, CONTROL_DIFFERS, CONTROL_UNKNOWN };
@@ -57,6 +57,8 @@ static unsigned hidden_count, refresh_preference;
 static int show_hidden, show_environment, home_options, home_favorites, detail = -1, forget_pending, forget_confirm;
 static int http_confirm, http_session;
 static char room_filter[64];
+static unsigned room_first;
+static int room_browser, unknown_room, connection_prompt;
 static uint64_t latest_sync;
 static int limited, online, dirty, edit_token, favorites_only, save_endpoint, selected, requested_on, frame_ready;
 static int settings_pending, search_editor, favorites_ready, resume_pending;
@@ -386,7 +388,8 @@ static int contains(const char *text, const char *pattern) {
 
 static int matches_filters(const ha_entity *entity) {
     if ((hidden_index(entity->id) >= 0) != show_hidden) return 0;
-    if (room_filter[0] && !same(room_filter, live_room((unsigned)(entity - entities)))) return 0;
+    const char *area = live_area_id((unsigned)(entity - entities));
+    if ((unknown_room && area[0]) || (room_filter[0] && !same(room_filter, area))) return 0;
     if (show_environment) {
         const char *kind = entity->device_class;
         if (!(same(kind, "temperature") || same(kind, "humidity") || same(kind, "aqi") ||
@@ -402,7 +405,17 @@ static int matches_filters(const ha_entity *entity) {
 }
 
 static unsigned dashboard_order(unsigned order) {
-    if (!favorites_only || show_hidden) return order;
+    if (!favorites_only || show_hidden) {
+        // Put household controls before telemetry while preserving order within each group.
+        for (int group = 0; group < 2; ++group) {
+            for (unsigned i = 0; i < count; ++i) {
+                if (ha_is_sensor(&entities[i]) != group) continue;
+                if (!order) return i;
+                --order;
+            }
+        }
+        return count;
+    }
     if (order < favorite_count) {
         for (unsigned i = 0; i < count; ++i)
             if (same(favorite_ids[order], entities[i].id)) return i;
@@ -492,7 +505,8 @@ static void render_search(void) {
         label(448 + (int)(i % 7) * 48, 140 + (int)(i / 7) * 48, 44, 44, 19, key, KEY_BASE + key_index);
     }
     label(448, 429, 112, 38, 18, "退格", BACKSPACE);
-    label(16, 414, 416, 50, 20, "查看筛选后的设备", SEARCH_DONE);
+    label(16, 414, 160, 50, 20, "返回首页", RETURN_HOME);
+    label(186, 414, 246, 50, 20, "查看筛选结果", SEARCH_DONE);
 }
 
 static void render_control_result(void) {
@@ -670,11 +684,47 @@ static void render_appliance_confirmation(const ha_entity *entity) {
     button(412, 367, 264, 48, 21, "确认", confirm, confirm ? BUTTON_PRIMARY : BUTTON_DISABLED);
 }
 
+static void all_devices(void) {
+    favorites_only = show_hidden = show_environment = home_options = search_editor = 0;
+    connection_prompt = room_browser = unknown_room = 0;
+    category = first = room_first = 0;
+    room_filter[0] = query[0] = 0;
+    selected = detail = -1;
+}
+
+static void render_rooms(void) {
+    unsigned total = live_area_count();
+    label(20, 88, 570, 45, 25, "房间", 0);
+    label(605, 88, 175, 45, 20, "返回首页", RETURN_HOME);
+    if (room_first >= total) room_first = 0;
+    for (unsigned i = room_first; i < total && i < room_first + 6; ++i) {
+        unsigned slot = i - room_first;
+        char text[96];
+        unsigned devices = 0;
+        for (unsigned j = 0; j < count; ++j)
+            if (hidden_index(entities[j].id) < 0 && same(live_area_id(j), live_area_key(i))) ++devices;
+        char *end = copy(copy(text, live_area_name(i)), " · ");
+        copy(digits(end, devices), " 项");
+        label(20 + 255 * (slot % 3), 155 + 105 * (slot / 3), 244, 85, 20, text, ROOM_BASE + i);
+    }
+    if (!total) label(20, 165, 750, 50, 21, "尚未读取到 HA 房间，可查看归属未知的设备。", 0);
+    if (room_first) label(20, 412, 150, 48, 19, "上一页", ROOM_PREV);
+    if (room_first + 6 < total) label(182, 412, 150, 48, 19, "下一页", ROOM_NEXT);
+    label(390, 412, 385, 48, 19, "未分配或归属未知的设备", ROOM_UNKNOWN);
+}
+
 static void render_dashboard(void) {
     if (feedback != CONTROL_NONE) {
         render_control_result();
         return;
     }
+    if (connection_prompt) {
+        label(120, 150, 570, 65, 23, "更换连接将结束当前会话，需要重新填写令牌。", 0);
+        label(120, 296, 260, 65, 20, "返回首页", RETURN_HOME);
+        label(415, 296, 260, 65, 20, "确认更换连接", CHANGE_CONNECTION);
+        return;
+    }
+    if (room_browser) { render_rooms(); return; }
     if (search_editor) {
         render_search();
         return;
@@ -687,6 +737,7 @@ static void render_dashboard(void) {
         label(412, 190, 264, 52, 20, home_favorites ? "默认显示收藏" : "默认显示全部", DEFAULT_HOME);
         label(124, 255, 264, 52, 20, show_hidden ? "返回普通设备" : "管理隐藏设备", SHOW_HIDDEN);
         label(412, 255, 264, 52, 20, show_environment ? "返回设备列表" : "查看环境与能耗", SHOW_ENVIRONMENT);
+        label(124, 322, 552, 40, 18, "更换 Home Assistant 连接", SETTINGS);
         label(124, 370, 552, 46, 20, "返回", DETAIL_BACK);
         return;
     }
@@ -794,9 +845,9 @@ static void render_dashboard(void) {
               requested_on ? "确认开启" : "确认关闭", CONFIRM_CONTROL, BUTTON_PRIMARY);
         return;
     }
-    label(16, 88, 130, 44, 18, "连接设置", SETTINGS);
+    label(16, 88, 130, 44, 18, "全部设备", RETURN_HOME);
     label(156, 88, 124, 44, 18, online ? "刷新" : "立即重连", REFRESH);
-    button(290, 88, 150, 44, 18, favorites_only ? "全部设备" : "我的收藏", SHOW_FAVORITES,
+    button(290, 88, 150, 44, 18, "我的收藏", SHOW_FAVORITES,
            favorites_only ? BUTTON_SELECTED : BUTTON_SECONDARY);
     button(450, 88, 154, 44, 18, query[0] ? "编辑搜索" : "搜索设备", SEARCH,
            query[0] ? BUTTON_SELECTED : BUTTON_SECONDARY);
@@ -804,7 +855,9 @@ static void render_dashboard(void) {
            show_hidden || show_environment ? BUTTON_SELECTED : BUTTON_SECONDARY);
     unsigned visible = 0, skip = first, total = rendered_count();
     if (!total) {
-        if (active == READ_LIST || next == READ_LIST) {
+        if ((room_filter[0] || unknown_room) && active != READ_LIST && next != READ_LIST)
+            label(20, 160, 755, 48, 21, "这个房间暂无已载入的可见设备。", 0);
+        else if (active == READ_LIST || next == READ_LIST) {
             label(20, 160, 740, 45, 22, "正在同步设备状态…", 0);
         } else if (count) {
             label(20, 160, 740, 45, 22, "没有符合条件的设备", 0);
@@ -841,10 +894,7 @@ static void render_dashboard(void) {
     }
     if (first) label(16, 414, 160, 50, 18, "上一页", PREVIOUS);
     if (first + VISIBLE_ROWS < total) label(188, 414, 160, 50, 18, "下一页", NEXT);
-    int rooms_available = 0;
-    for (unsigned i = 0; i < count && !rooms_available; ++i) rooms_available = live_room(i)[0] != 0;
-    if (rooms_available) label(360, 414, 218, 50, 18, room_filter[0] ? room_filter : "全部房间", NEXT_ROOM);
-    else if (limited) label(360, 414, 218, 50, 18, "最多显示 64 个设备", 0);
+    label(360, 414, 218, 50, 18, "房间", NEXT_ROOM);
     label(590, 414, 194, 50, 18, categories[category], NEXT_CATEGORY);
 }
 
@@ -856,7 +906,17 @@ static void render(const dawan_app_host *host) {
     background->kind = DAWAN_BOX;
     background->width = 800; background->height = 480;
     background->background = 0x0f141a; background->opacity = 255;
-    label(16, 13, 768, 35, 30, "大万 Smart Home", 0);
+    const char *title = "大万 Smart Home";
+    if (page == DASHBOARD && !room_browser) {
+        if (unknown_room) title = "归属未知的设备";
+        else if (room_filter[0]) {
+            for (unsigned i = 0; i < live_area_count(); ++i)
+                if (same(room_filter, live_area_key(i))) title = live_area_name(i);
+        } else if (favorites_only) title = "我的收藏";
+        else if (query[0] || category) title = "筛选结果";
+        else if (limited) title = "全部设备 · 已载入 64 项";
+    }
+    label(16, 13, 768, 35, 30, title, 0);
     char freshness[112];
     if (page == DASHBOARD && !online && latest_sync && now >= latest_sync) {
         uint64_t elapsed = now - latest_sync;
@@ -1199,7 +1259,8 @@ static void poll(const dawan_app_host *host) {
                 report(&host->ui.base, 7924, "Nonempty favorites restored at startup");
             }
         }
-        if (page == DASHBOARD) favorites_only = home_favorites;
+        if (page == DASHBOARD && !room_browser && !search_editor && !room_filter[0] && !unknown_room)
+            favorites_only = home_favorites && favorite_count;
         favorites_ready = 1;
     } else if (op == SAVE_FAVORITES) {
         if (valid) next = VERIFY_FAVORITES;
@@ -1246,7 +1307,7 @@ static void poll(const dawan_app_host *host) {
                 live_reset_rooms(parsed);
                 if (catalog_changed) {
                     detail = -1;
-                    room_filter[0] = 0;
+                    first = 0;
                 }
             }
             memcpy(entities, staging, parsed * sizeof(*entities));
@@ -1397,6 +1458,7 @@ static void poll(const dawan_app_host *host) {
 static void connect_to_ha(void) {
     static const char prefix[] = "Bearer ";
     for (unsigned i = 0; i < 7; ++i) authorization[i] = prefix[i];
+    all_devices();
     page = DASHBOARD;
     count = first = failures = favorite_count = hidden_count = refresh_preference = 0;
     online = 0;
@@ -1428,6 +1490,7 @@ static void edit_field(char *field, unsigned capacity, unsigned action) {
 }
 
 static void handle(const dawan_streaming_host *stream, unsigned action) {
+    if (!action) return;
     if (page == PAIRING) {
         if (action == PAIR_CANCEL) pair_cancel();
         return;
@@ -1499,8 +1562,31 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             }
             return;
         }
+        if (action == RETURN_HOME) { all_devices(); dirty = 1; return; }
+        if (room_browser) {
+            unsigned areas = live_area_count();
+            if (action == ROOM_PREV && room_first >= 6) room_first -= 6;
+            else if (action == ROOM_NEXT && room_first + 6 < areas) room_first += 6;
+            else if (action == ROOM_UNKNOWN || (action >= ROOM_BASE && action < ROOM_BASE + areas)) {
+                all_devices();
+                if (action == ROOM_UNKNOWN) unknown_room = 1;
+                else copy(room_filter, live_area_key(action - ROOM_BASE));
+            }
+            dirty = 1;
+            return;
+        }
+        if (connection_prompt) {
+            if (action == CHANGE_CONNECTION && active == IDLE && next == IDLE) {
+                connection_prompt = 0;
+                if (live_active()) settings_pending = 1;
+                else enter_settings();
+            }
+            dirty = 1;
+            return;
+        }
         if (home_options) {
             if (action == DETAIL_BACK) home_options = 0;
+            else if (action == SETTINGS) { home_options = 0; connection_prompt = 1; }
             else if ((action == REFRESH_INTERVAL || action == DEFAULT_HOME) &&
                      favorites_ready && active == IDLE && next == IDLE) {
                 if (action == REFRESH_INTERVAL) {
@@ -1511,6 +1597,7 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             } else if (action == SHOW_HIDDEN || action == SHOW_ENVIRONMENT) {
                 show_hidden = action == SHOW_HIDDEN && !show_hidden;
                 show_environment = action == SHOW_ENVIRONMENT && !show_environment;
+                unknown_room = 0;
                 favorites_only = category = first = 0;
                 query[0] = room_filter[0] = 0;
                 home_options = 0;
@@ -1562,17 +1649,13 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             dirty = 1;
             return;
         }
-        if (action == SETTINGS && active == IDLE && next == IDLE) {
-            if (live_active()) {
-                selected = -1;
-                settings_pending = 1;
-                status("Closing live connection...");
-            } else enter_settings();
-        } else if (action == REFRESH && active == IDLE && next == IDLE) {
+        if (action == REFRESH && active == IDLE && next == IDLE) {
             selected = -1;
             next = READ_LIST;
         } else if (action == SHOW_FAVORITES) {
-            favorites_only = !favorites_only;
+            int open_favorites = !favorites_only;
+            all_devices();
+            favorites_only = open_favorites;
             show_environment = show_hidden = 0;
             selected = -1;
             first = 0;
@@ -1580,32 +1663,17 @@ static void handle(const dawan_streaming_host *stream, unsigned action) {
             selected = -1;
             home_options = 1;
         } else if (action == NEXT_ROOM) {
-            unsigned i = 0;
-            if (room_filter[0]) {
-                while (i < count && !same(live_room(i), room_filter)) ++i;
-                if (i < count) ++i;
-            }
-            for (; i < count; ++i) {
-                if (!live_room(i)[0]) continue;
-                unsigned prior = 0;
-                while (prior < i && !same(live_room(prior), live_room(i))) ++prior;
-                if (prior == i) break;
-            }
-            copy(room_filter, i < count ? live_room(i) : "");
-            first = 0;
+            all_devices();
+            room_browser = 1;
         } else if (action == SEARCH) {
-            selected = -1;
+            all_devices();
             search_editor = 1;
         } else if (action == NEXT_CATEGORY) {
             category = (category + 1) % (sizeof(categories) / sizeof(categories[0]));
             selected = -1;
             first = 0;
         } else if (action == CLEAR_FILTERS) {
-            favorites_only = show_environment = show_hidden = 0;
-            category = first = 0;
-            selected = -1;
-            room_filter[0] = 0;
-            wipe(query, sizeof(query));
+            all_devices();
         } else if (action == PREVIOUS && first >= VISIBLE_ROWS) first -= VISIBLE_ROWS;
         else if (action == NEXT && first + VISIBLE_ROWS < rendered_count()) first += VISIBLE_ROWS;
         else if (action == CANCEL_CONTROL && active == IDLE && next == IDLE) selected = -1;
@@ -1795,6 +1863,7 @@ int32_t dawan_main(const dawan_host *base, uint32_t event) {
         selected = -1; online = 0; count = first = favorite_count = failures = 0;
         hidden_count = refresh_preference = 0;
         detail = -1;
+        all_devices();
         show_hidden = show_environment = home_options = home_favorites = forget_pending = forget_confirm = 0;
         http_session = http_confirm = 0;
         latest_sync = 0;

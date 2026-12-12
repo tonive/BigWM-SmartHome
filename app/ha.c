@@ -193,6 +193,10 @@ int ha_display_string(const uint8_t *json, size_t size, char *out, size_t capaci
     return text((span){json, json + size}, out, capacity, 0);
 }
 
+int ha_is_sensor(const ha_entity *entity) {
+    return prefix(entity->id, "sensor.") || prefix(entity->id, "binary_sensor.");
+}
+
 static int supported(const char *id) {
     return prefix(id, "light.") || prefix(id, "switch.") || prefix(id, "fan.") ||
            prefix(id, "sensor.") || prefix(id, "binary_sensor.") || prefix(id, "input_boolean.") ||
@@ -506,7 +510,15 @@ int ha_read_entities(const uint8_t *json, size_t size, ha_entity list[HA_ENTITY_
             ha_entity entity;
             if (entity_from((span){start, input.at}, &entity)) {
                 if (used < HA_ENTITY_LIMIT) list[used++] = entity;
-                else overflow = 1;
+                else {
+                    overflow = 1;
+                    // A long list of diagnostics must not crowd later household controls out of the cache.
+                    if (!ha_is_sensor(&entity)) {
+                        unsigned slot = used;
+                        while (slot && !ha_is_sensor(&list[slot - 1])) --slot;
+                        if (slot) list[slot - 1] = entity;
+                    }
+                }
             }
             skip(&input);
             if (input.at == input.end || *input.at != ',') break;

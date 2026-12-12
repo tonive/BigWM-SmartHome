@@ -62,13 +62,15 @@ int main(void) {
     size_t used = 1;
     for (unsigned i = 0; i <= HA_ENTITY_LIMIT; ++i) {
         int written = snprintf(list + used, sizeof(list) - used,
-                               "%s{\"entity_id\":\"sensor.fixture_%u\",\"state\":\"24\"}", i ? "," : "", i);
+                               "%s{\"entity_id\":\"%s.fixture_%u\",\"state\":\"24\"}", i ? "," : "",
+                               i == HA_ENTITY_LIMIT ? "light" : "sensor", i);
         assert(written > 0 && (size_t)written < sizeof(list) - used);
         used += (size_t)written;
     }
     list[used++] = ']';
     assert(ha_read_entities((const uint8_t *)list, used, catalog, &count, &limited));
     assert(count == HA_ENTITY_LIMIT && limited);
+    assert(!ha_is_sensor(&catalog[count - 1]));
     assert(!ha_read_entities((const uint8_t *)list, used - 1, catalog, &count, &limited));
     return 0;
 }

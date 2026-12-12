@@ -13,6 +13,10 @@ int live_ready(void);
 void live_clear(void);
 void live_reset_rooms(unsigned entities);
 const char *live_room(unsigned entity);
+const char *live_area_id(unsigned entity);
+unsigned live_area_count(void);
+const char *live_area_key(unsigned index);
+const char *live_area_name(unsigned index);
 int live_same_device(unsigned first, unsigned second);
 
 #endif

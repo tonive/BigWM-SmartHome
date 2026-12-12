@@ -42,6 +42,8 @@ int main(void) {
     registry_received = 4;
     feed("{\"id\":4,\"type\":\"result\",\"success\":true,\"result\":["
          "{\"area_id\":\"office\",\"name\":\"Office\"},{\"area_id\":\"living\",\"name\":\"Living\"}]}", entities);
+    assert(live_area_count() == 2 && !strcmp(live_area_name(0), "Office"));
+    assert(!strcmp(live_area_id(0), live_area_key(1)));
     assert(!registry_command && !registry_received && live_same_device(0, 1));
     assert(!strcmp(live_room(0), "Living") && !strcmp(live_room(1), "Office"));
     live_reset_rooms(2);

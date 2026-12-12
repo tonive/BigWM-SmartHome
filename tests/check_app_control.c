@@ -688,5 +688,27 @@ int main(void) {
     poll(host);
     assert(online && next == IDLE && feedback == CONTROL_UNKNOWN && submissions == before + 2);
     assert(!strcmp(entities[0].state, "on"));
+    all_devices();
+    feedback = CONTROL_NONE;
+    copy(authorization, "Bearer synthetic.value.here");
+    handle(&stream, SHOW_FAVORITES);
+    handle(&stream, SEARCH);
+    assert(search_editor && !favorites_only);
+    handle(&stream, NEXT_CATEGORY);
+    handle(&stream, SEARCH_DONE);
+    assert(!search_editor && category);
+    handle(&stream, RETURN_HOME);
+    assert(page == DASHBOARD && online && !category && !query[0]);
+    handle(&stream, NEXT_ROOM);
+    assert(room_browser);
+    handle(&stream, ROOM_UNKNOWN);
+    assert(unknown_room && !room_browser);
+    handle(&stream, RETURN_HOME);
+    handle(&stream, HOME_OPTIONS);
+    handle(&stream, SETTINGS);
+    assert(connection_prompt && !settings_pending && page == DASHBOARD);
+    handle(&stream, RETURN_HOME);
+    assert(!connection_prompt && online && !unknown_room && !room_browser);
+    assert(!strcmp(authorization, "Bearer synthetic.value.here"));
     return 0;
 }

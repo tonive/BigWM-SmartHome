@@ -43,6 +43,7 @@ int ha_read_entities(const uint8_t *json, size_t size, ha_entity list[HA_ENTITY_
 int ha_read_entity(const uint8_t *json, size_t size, ha_entity *entity);
 int ha_state_string(const uint8_t *json, size_t size, char *out, size_t capacity);
 int ha_display_string(const uint8_t *json, size_t size, char *out, size_t capacity);
+int ha_is_sensor(const ha_entity *entity);
 int ha_is_scene(const ha_entity *entity);
 int ha_is_script(const ha_entity *entity);
 int ha_is_vacuum(const ha_entity *entity);

@@ -8,6 +8,8 @@ static int retire_error, waiting_pong, updated, ready, snapshot;
 static unsigned received;
 static uint8_t incoming[65536], chunk[4096], transmit[HA_ENTITY_LIMIT * (HA_ENTITY_ID_SIZE + 4) + 96];
 static char expected_accept[29];
+static struct { char key[48], name[64]; } areas[HA_ENTITY_LIMIT];
+static unsigned area_count;
 static unsigned registry_command, registry_received;
 static char entity_area[HA_ENTITY_LIMIT][48], entity_device[HA_ENTITY_LIMIT][48];
 static char room_name[HA_ENTITY_LIMIT][64];
@@ -15,6 +17,7 @@ static char room_name[HA_ENTITY_LIMIT][64];
 #include "ws_protocol.inc"
 
 void live_reset_rooms(unsigned entities) {
+    area_count = 0;
     wipe(entity_area, sizeof(entity_area));
     wipe(entity_device, sizeof(entity_device));
     wipe(room_name, sizeof(room_name));
@@ -23,6 +26,10 @@ void live_reset_rooms(unsigned entities) {
 }
 
 const char *live_room(unsigned entity) { return room_name[entity]; }
+unsigned live_area_count(void) { return area_count; }
+const char *live_area_key(unsigned index) { return areas[index].key; }
+const char *live_area_name(unsigned index) { return areas[index].name; }
+const char *live_area_id(unsigned entity) { return room_name[entity][0] ? entity_area[entity] : ""; }
 int live_same_device(unsigned first, unsigned second) {
     return entity_device[first][0] && equal((const uint8_t *)entity_device[first], length(entity_device[first]),
                                             entity_device[second], 0);
@@ -62,6 +69,12 @@ static void read_registry(unsigned command, struct json_span result, const ha_en
     for (struct json_span item = next_item(&array); item.length; item = next_item(&array)) {
         char key[HA_ENTITY_ID_SIZE];
         if (!registry_key(item, command == 2 ? "ei" : command == 3 ? "id" : "area_id", key, sizeof(key))) continue;
+        if (command == 4 && area_count < HA_ENTITY_LIMIT &&
+            registry_key(item, "area_id", areas[area_count].key, sizeof(areas[0].key))) {
+            struct json_span name = member(item, "name");
+            if (name.length && ha_display_string(name.bytes, name.length, areas[area_count].name,
+                                                 sizeof(areas[0].name))) ++area_count;
+        }
         for (unsigned i = 0; i < count; ++i) {
             const char *match = command == 2 ? entities[i].id : command == 3 ? entity_device[i] : entity_area[i];
             if (!equal((const uint8_t *)match, length(match), key, 0)) continue;
